@@ -22,6 +22,15 @@ VENDORED_WEIGHTS = [
     'p8/vector/weights/close_drawer_single.pt',
     'p8/vector/weights/press_dual.pt',
     'p8/vector/weights/press_single.pt',
+    'p8/vector/weights/close_drawer_replay.pt',
+    'p8/vector/weights/press_replay.pt',
+    'p9/advance/weights/close_drawer_dual.pt',
+    'p9/advance/weights/close_drawer_single.pt',
+    'p9/advance/weights/press_dual.pt',
+    'p9/advance/weights/press_single.pt',
+    'p6/geometry/dimensions.json',
+    'p10/dev/windows/close_drawer/windows.json',
+    'p10/dev/windows/press/windows.json',
 ]
 
 
@@ -50,14 +59,14 @@ def main():
     csv_ok = (ROOT / 'p10/rl_pilot/results/formal_m5_drawer/eval_episodes.csv').is_file()
     ok_l1 &= check_item('Archived verified CSVs', csv_ok, 'p10/rl_pilot/results/formal_m5_drawer/')
 
-    print('\n[Level 1/2] 仓库内置轻量预训练权重（约 2.5 MB）：')
+    print('\n[Level 1/2] 仓库内置预训练权重与运行时配置（约 21 MB）：')
     w_ok = True
     for rel in VENDORED_WEIGHTS:
         p = ROOT / rel
         if not p.is_file():
             w_ok &= check_item(rel, False)
     if w_ok:
-        check_item(f'All {len(VENDORED_WEIGHTS)} vendored .pt weights', True)
+        check_item(f'All {len(VENDORED_WEIGHTS)} vendored weights & runtime JSONs', True)
 
     print('\n[Level 2/3] Isaac Sim 仿真训练与复现外部依赖：')
     ok_sim = True

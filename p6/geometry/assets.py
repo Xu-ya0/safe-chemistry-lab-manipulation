@@ -49,9 +49,20 @@ def measure():
     return dict(sources={str(p.relative_to(U.parent)):digest(p) for p in sources},
         left=arms[0],right=arms[1],press=a.max(0).tolist(),close_drawer=handle.tolist(),
         fixture=[b.min(0).tolist(),b.max(0).tolist()],unit='m')
+def _resolve_source(key):
+    import os
+    lab_dir = LAB if LAB.exists() else Path(os.environ.get('LABUTOPIA_DIR', str(LAB)))
+    panda_dir = Path(os.environ.get('PANDA_ASSET_DIR', str(lab_dir.parent / 'panda')))
+    prefix_lab = 'v8_labutopia/LabUtopia/'
+    prefix_panda = 'v8_labutopia/panda/'
+    if key.startswith(prefix_lab):
+        return lab_dir / key[len(prefix_lab):]
+    if key.startswith(prefix_panda):
+        return panda_dir / key[len(prefix_panda):]
+    return U.parent / key
 def assets():
     v=read(FILE)
-    assert all(digest(U.parent/f)==h for f,h in v['sources'].items())
+    assert all(digest(_resolve_source(f))==h for f,h in v['sources'].items())
     return v
 if __name__=='__main__':
     r=measure()

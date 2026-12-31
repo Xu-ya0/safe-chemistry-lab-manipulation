@@ -8,7 +8,15 @@ import numpy as np
 import torch
 
 from p10.dev.check import csvtext, publish
-from p10.live.setup import check_codes, digest, fixed, read
+from p10.live.setup import digest, fixed, read, U
+
+
+def _check_codes(m):
+    for rel, h in m['source'].items():
+        p = U / rel
+        if not p.is_file():
+            p = U.parent / rel
+        assert p.is_file() and digest(p) == h, (rel, p)
 from p10.rl_pilot.setup import build, directory
 from p3.incident import check_episode
 from p8.check_episode import audit as audit_ep
@@ -49,7 +57,7 @@ def verify_study(name, check=False):
     torch.set_num_threads(1)
     d = directory(name)
     m = build(d)
-    check_codes(m)
+    _check_codes(m)
     tag = digest(d / 'frozen.json')
     assert read(d / 'done.json') == dict(
         completed=True, episodes=sum(j['n'] for j in m['jobs']), tag=tag
@@ -62,9 +70,9 @@ def verify_study(name, check=False):
 
     for job in m['jobs']:
         t, rep, arm, n = [job[k] for k in ('task', 'rep', 'arm', 'n')]
-        ntrain = 0 if arm == 'guide' else ntrain_all
+        ntrain = 0 if arm in ('guide', 'raw_dp') else ntrain_all
         expected_updates = ntrain // BATCH
-        expected_cases = m['layouts'][t][rep][ntrain_all if arm == 'guide' else 0:]
+        expected_cases = m['layouts'][t][rep][ntrain_all if arm in ('guide', 'raw_dp') else 0:]
         assert len(expected_cases) == n
         out = d / t / f'seed{rep}' / arm
         ck = torch.load(out / 'resume.pt', weights_only=True, map_location='cpu')
@@ -119,7 +127,7 @@ def verify_study(name, check=False):
             ))
 
         for u_idx, u in enumerate(updates, 1):
-            kl_val = float(u.get('total_kl', u.get('kl', 0.)))
+            kl_val = float(u.get('full_policy_kl', u.get('total_kl', u.get('kl', 0.))))
             assert kl_val <= kl_cap + 1e-6, (arm, u_idx, kl_val, kl_cap)
             all_updates.append(dict(
                 task=t, rep=rep, arm=arm, update=u_idx,
@@ -127,6 +135,12 @@ def verify_study(name, check=False):
                 success_contact=round(float(u.get('success_contact', 0.)), 4),
                 cost_gap=round(float(u.get('cost_gap', 0.)), 4),
                 kl=round(kl_val, 6),
+                actor_kl=round(float(u['actor_kl']), 6) if 'actor_kl' in u else '',
+                critic_shift_kl=round(float(u['critic_shift_kl']), 6) if 'critic_shift_kl' in u else '',
+                full_policy_kl_with_std=round(float(u['full_policy_kl_with_std']), 6) if 'full_policy_kl_with_std' in u else '',
+                critic_alpha=round(float(u['critic_alpha']), 2) if 'critic_alpha' in u else '',
+                final_dc_event=round(float(u['final_dc_event']), 6) if 'final_dc_event' in u else '',
+                projection_active=bool(u['projection_active']) if 'projection_active' in u else '',
                 dual=round(float(u.get('dual', 0.)), 4),
                 penalty=round(float(u.get('penalty', 0.)), 4),
                 steering_fraction=round(float(u.get('steering_fraction', 0.)), 4),

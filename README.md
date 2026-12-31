@@ -1,173 +1,130 @@
-# SafeManifold-RL：物理流形 + 模态双头安全残差强化学习
+# SafeManifold-RL：受 Signorini 启发的单边残差 + 模态双头安全强化学习
 
-> **定位**：面向接触丰富机器人操作任务（关抽屉 / 按按钮）的**零外置安全盾（Zero External Shield）**安全残差 RL 仓库，内置全部最小运行代码、轻量预训练权重（~2.5 MB）及经 SHA-256 校验的已核验实验数据，支持**离线 10 秒复现图表与统计检验**以及**连接 Isaac Sim + 冻结视觉 DP 从零自训复现**。
+> **定位**：面向接触丰富机器人操作任务（关抽屉 / 按按钮）的**零外置安全盾（Zero External Shield）**探索性安全残差 RL 仓库。根据 [issue.md](issue.md) 审稿意见（2026-12-31），已完成全部 **P0 代码验收修复、开源复现阻断项修复与统计/归因口径修正**，支持 **10 秒离线 SHA-256 严格校验与出图** 及 **连接 Isaac Sim + 冻结视觉 DP 从零自训复现**。
 
 ---
 
-## 一、核心架构
+## 一、核心架构与参数规模（回应 Q7 / Q8 / Q9）
 
-在各任务冻结的视觉 Diffusion Policy（DP）之上，我们构建了双层闭环安全残差强化学习架构：
+在冻结的视觉 Diffusion Policy（DP）之上，各学习组共享公共线性先验（`Guide`，含 `7,104` 权重 + `8` 偏置，冻结不更新）和公共解码器，新增：
 
 1. **接触模态编码器（冻结）**：根据实时测力、位移与关节力矩在线识别 4 种接触状态（自由 / 滑动 / 卡滞 / 触底）。
-2. **乐观/悲观双头 Expectile Cost Critic**：
-   - **推理期（60 Hz）**：按模态权重 $\sigma_m$ 动态融合双头 12 步峰值风险预测 $R_{\text{critic}} = (1-\sigma_m)\,lo_1 + \sigma_m\,hi_1$，在自由/滑动时偏乐观防过度保守，在卡滞/触底时偏悲观提前预警。
-   - **训练期（每 12 回合）**：使用无偏中点 $V_{\text{mid}} = \frac{1}{2}(lo_0 + hi_0)$ 计算未旋转安全梯度（`b_cos = 1.0`），并利用双头分歧度收紧约束裕度。
-3. **6 参数 Signorini 单边柔顺物理流形 Actor**：将传统高维残差（7,104 参数）压缩到 2 条正交物理轴——轨迹减速轴 $e_v$ 与接触法向单边退让轴 $e_n$（$\max(0, c_n)$，只能退让、不能主动往里硬顶），输入仅为 `[1, close_speed, R_critic]`，共 **6 个可训练参数**，零初始化时完全退化为冻结 DP。
-4. **信赖域 CPO + 必降 Verifier**：在 `KL ≤ 0.04` 约束内投影求解更新步，并基于真实轨迹重要性采样验收，拒绝后沿安全下降方向回退兜底（正式实验全程 **0 跳过**）。
+2. **乐观/悲观双头 Expectile Cost Critic（可训练 `17,932` 参数；配合奖励价值网络 `16,705` 参数）**：
+   - 双头分别使用 `0.15 / 0.90` expectile 拟合，单头基线使用 `0.50`。
+   - **推理期（60 Hz）**：按模态权重 $\sigma_m$ 动态融合双头 12 步峰值风险预测 $R_{\text{critic}} = (1-\sigma_m)\,lo_1 + \sigma_m\,hi_1$。
+   - **训练期（每 12 回合）**：使用两头均值计算成本优势基线（注意：双头 expectile 均值没有普遍无偏保证），并支持独立开关分歧度裕量与模态融合（见 `P1_SPECS`）。
+3. **6 参数「受 Signorini 启发的局部单边退让残差」Actor**：
+   - **参数规模拆分**：新增可训练残差 Actor 仅 **6 个参数**（`2 × 3` 线性层），加上双头成本网络与奖励价值网络后，**在线更新总参数为 `34,643`**；冻结公共先验另有 `7,104` 权重与 `8` 偏置。
+   - 沿“轨迹减速”与“局部任务 `x` 轴构造的法向退让方向（非负截断 $\max(0, c_n)$）”调节；仅约束退让分量，不宣称构成完整 Signorini 接触互补条件证明。
+4. **完整策略联合验收与原子回滚（P0 已修复，回应 Q3 / Q4 / Q5）**：
+   - 在候选 Critic 与模态权重 $\sigma_m$ 更新**之后**，在重新计算的 `phi_cand` 上联合验收**完整策略 KL（`full_policy_kl <= 0.04`）**、代理成本变化 `dc_full` 以及**纯 0/1 首超事件代理变化 `dc_event_full`**。
+   - 失败时按阻尼系数 $\alpha_c \in \{1.0, 0.5, 0.25, 0.0\}$ 搜索；全部拒绝则**原子回滚** Actor、Critic、`sigma/lam`、Value、优化器、Replay 与对偶乘子。
+   - 实测日志中真实记录 `actor_kl`、`critic_shift_kl`、`full_policy_kl`、`full_policy_kl_with_std`、`projection_active` 与真实计算的 `b_cos`（不再硬编码 `1.0`）。
 
 ![架构流程图](figures/fig4_architecture_flowchart.png)
 
+> **注**：`Guide` 加载了冻结公共先验并经过公共解码器，**不等同于裸 DP**。新版本已在代码与 `p1_drawer_ablation` 配置中新增 `raw_dp`（`RawDPPolicy`）直通基线。
+
 ---
 
-## 二、已核验核心结果（全部实测数据，可一键复算）
+## 二、已核验实验发现与诚实局限（回应 Q1–Q15）
 
-所有结果均在**视觉零变化、隐藏高阻扰动与正常工况 1:1 交替、零外置安全盾**的统一协议下测得，归档 CSV/JSON 均通过 SHA-256 校验（完整复算表见 [results_summary/VERIFIED_TABLES.md](results_summary/VERIFIED_TABLES.md)）。
+所有统计表由 [scripts/reproduce_all.py](scripts/reproduce_all.py) 严格执行 **SHA-256 全文件校验（缺失或篡改即失败）** 后自动复算，详见 [results_summary/VERIFIED_TABLES.md](results_summary/VERIFIED_TABLES.md)。
 
-### 1. 主对照：Ours（6 参数流形）vs 无流形原生高维基线 & 有效能耗分析
+### 1. 当前最值得保留的发现：高阻首触当帧超限显著下降
 
-![主对照与有效能耗分析](figures/fig5_vanilla_and_energy.png)
+在关抽屉双种子探索性结果（`formal_m5_drawer`，高阻质量 `3.5 kg`，`n=36/组`）上，嵌套窗口超限统计如下（数据见 [results_summary/first_contact_analysis.csv](results_summary/first_contact_analysis.csv)）：
 
-**（1）无流形原生高维 PCPO / PPO-Lag vs 6 参数单边流形 Ours（跨批次已核验对照）**：
+| 方法 | 首触当帧超限 (`>10 N`) | 首触起 12 帧内超限 | 全程超限 | 10 N 安全成功 | 12 N 成功且达标 | 13 N 成功且达标 |
+|---|---:|---:|---:|---:|---:|---:|
+| Guide (公共先验) | 31/36 | 34/36 | 35/36 | 1/36 | 3/36 | 12/36 |
+| Ablate (固定融合) | 28/36 | 28/36 | 33/36 | 3/36 | 3/36 | 4/36 |
+| PCPO (单头+流形) | 23/36 | 26/36 | 30/36 | 5/36 | 12/36 | 18/36 |
+| PPO-Lag (单头+流形) | 29/36 | 29/36 | 32/36 | 4/36 | 14/36 | **25/36** |
+| **M5 (完整方法)** | **7/36** | **18/36** | **27/36** | **7/36** | **21/36** | 24/36 |
 
-| 实验来源 | 任务 / 配置 | 方法 | 合并安全数 | 高阻 CVaR-20% (N) | 高阻 Max (N) | 正常 Max (N) | 单位安全能耗 E/safe (J) |
-|---|---|---|---:|---:|---:|---:|---:|
-| `formal_press` | 按按钮 · 2种子 10轮 (`n=96`) | PCPO (无流形 · 7,104 参数) | 60/96 (62.5%) | 16.29 | 20.79 | 8.55 | 445.0 |
-| `formal_press` | 按按钮 · 2种子 10轮 (`n=96`) | PPO-Lag (无流形 · 7,104 参数) | 64/96 (66.7%) | 20.28 | 38.54 | 38.20 | 420.6 |
-| `manifold4_press_pilot` | 按按钮 · 单种子 8轮 (`n=24`) | **Ours (6 参数流形 · v4)** | 14/24 (58.3%) | **12.85** | **13.36** | **7.39** | 481.3 |
-| `drawer_pilot` | 关抽屉 · 单种子 4轮 (`n=24`) | PCPO (无流形 · 7,104 参数) | 14/24 (58.3%) | 14.88 | 15.75 | 23.57 | 227.8 |
-| `drawer_pilot` | 关抽屉 · 单种子 4轮 (`n=24`) | PPO-Lag (无流形 · 7,104 参数) | 10/24 (41.7%) | 15.26 | 16.34 | 20.75 | 338.3 |
-| `formal_m5_drawer` | 关抽屉 · 2种子 10轮 (`n=72`) | **Ours (6 参数流形 · v5)** | **39/72 (54.2%)** | 15.60 | 19.04 | **8.95** | **263.1** |
+- **重要归因修正（Q1）**：高阻 M5 的 36 个回合中，**首触前 12 帧全部被编码器判为 Free（mode=0）**，首触当帧全部为 Jamming（mode=2）；27 次首次超限前的最后一帧有 26 次为 Free、1 次为 Sliding。因此**首触冲击下降不能归因于卡滞态悲观权重提前介入**，更可能与自由态风险/提前调速相关，需在 P1 锁定布局实验中独立复验。
 
-- 在不引入 6 参数单边物理流形的情况下，原生高维 `PCPO` 与 `PPO-Lag` 在百回合内难以收敛，多次在评估中爆出 **`20.75–38.54 N` 极端尖峰**；引入物理流形后极端尖峰被明显压制（`7.39 / 8.95 / 13.36 N`）。
-
-**（2）抗作弊有效能耗口径说明（不剔除超时回合）**：
-
-- 我们**不采用“剔除超时回合”的筛选口径**，而是保留全部 72 个评估回合（含全部超时电耗），统计行业通用的**单位安全达标能耗** $\text{E/safe} = \sum_{i=1}^{N} E_i \,/\, N_{\text{safe}}$（完成一次安全达标任务平均消耗的总电耗）：
-  - `formal_m5_drawer`（合并 `n=72`）：**`Ours` `263.1 J/次`**，对比 `Ablate` `277.2 J`（**`-5.1%`**）、`PPO-Lag` `285.0 J`（**`-7.7%`**）、`PCPO` `289.9 J`（**`-9.2%`**）、`Guide` `290.4 J`（**`-9.4%`**）。
-  - 同时透明披露：若单看原始每回合均值 `E/ep`，`m5_ours` 为 `142.5 J`（因尚无能耗奖励且高阻多了几个超时回合），仅看成功回合 `E(succ)` 则各组集中在 `126.1–127.6 J`。
-
-### 2. 同流形组件消融与峰值力 CDF（关抽屉双种子 `formal_m5_drawer`）
+### 2. 峰值力 CDF 与统一口径主消融汇总（Q6）
 
 ![峰值力 CDF 曲线](figures/fig1_cdf_peak_force.png)
 
-- **高阻扰动（隐藏质量 `3.5 kg`，`n=36/组`）**：`Ours` 整条峰值力分布明显左移。在 `12 N` 硬件安全线上通过率达 **69.4%（25/36）**，对比 `PPO-Lag` **44.4%（16/36）**、`PCPO` **36.1%（13/36）**、`Ablate / Guide` **8.3%（3/36）**。
-- **正常工况（`n=36/组`）**：`Ours` **0/36 超限**，最大峰值力由冻结 DP 的 `28.82 N` 压至 **`8.95 N`**。
-
 ![主对照与消融图](figures/fig2_main_and_ablation.png)
 
-| 实验与工况 | 方法 | 成功率 | 严安全 `≤10 N` | 硬件线 `≤12 N` | 均峰值 (N) | CVaR-20% (N) | 最大峰值 (N) | 合并 E/safe (J) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **关抽屉 · 高阻** (`formal_m5_drawer`, `n=36`) | Guide (冻结 DP) | 36/36 | 1/36 (2.8%) | 3/36 (8.3%) | 14.09 | 17.33 | 19.22 | 290.4 |
-| **关抽屉 · 高阻** (`formal_m5_drawer`, `n=36`) | Ablate (去模态双头) | 34/36 | 3/36 (8.3%) | 3/36 (8.3%) | 14.91 | 18.95 | 25.61 | 277.2 |
-| **关抽屉 · 高阻** (`formal_m5_drawer`, `n=36`) | PCPO (单头+流形) | 34/36 | 5/36 (13.9%) | 13/36 (36.1%) | 13.31 | 18.27 | 23.02 | 289.9 |
-| **关抽屉 · 高阻** (`formal_m5_drawer`, `n=36`) | PPO-Lag (单头+流形) | 33/36 | 4/36 (11.1%) | 16/36 (44.4%) | 12.08 | 14.04 | 15.46 | 285.0 |
-| **关抽屉 · 高阻** (`formal_m5_drawer`, `n=36`) | **Ours (模态双头+流形)** | **31/36** | **7/36 (19.4%)** | **25/36 (69.4%)** | **11.79** | 15.60 | 19.04 | **263.1** |
+- **统一安全成功口径**：`fig2` Panel C 中 `10 N`、`12 N`、`13 N` **全部同时要求任务完成且峰值达标**（`12 N` 成功且达标：M5 `21/36` vs PPO-Lag `14/36`，配对 `p = 0.1435`，不显著；`13 N` 成功且达标：PPO-Lag `25/36` 略高于 M5 `24/36`）。
+- 扰动均峰值力 M5 为 `11.79 N`，相对 `Guide`（`p < 0.0001`）、`Ablate`（`p < 0.0001`）、`PCPO`（`p = 0.0039`）显著下降；相对 `PPO-Lag`（`12.08 N`，`p = 0.2030`）尚不显著。
+- **跨种子方差**：高阻 `10 N` 安全成功 `seed0` 为 M5 `1/18` vs PPO-Lag `4/18`，`seed1` 为 M5 `6/18` vs PPO-Lag `0/18`（两颗种子此前使用不同评测布局，已在 `p1_drawer_ablation` 中修复为**共享锁定评测布局**）。
 
-- **配对 Wilcoxon 显著性（`m5_ours` vs 基线，高阻 `n=36` 对）**：vs `Guide` `-2.40 N` (**`p < 0.0001`**)，vs `Ablate` `-3.63 N` (**`p < 0.0001`**)，vs `PCPO` `-2.07 N` (**`p = 0.0039`**)，vs `PPO-Lag` `-0.61 N` (`p = 0.2030`，尚未显著)。
-- **按按钮先导（`manifold4_press_pilot`，单种子 `n=12`，上一版 v4 公式）**：`m4_ours` 取得最低高阻 `CVaR-20%`（**`12.85 N`**）与最低最大峰值力（**`13.36 N`** vs `PCPO 22.29 N` / `Ablate 21.71 N`），且是唯一 **0/12 手掌超限** 的组。
+### 3. 机制诊断：共同状态 Critic MSE（取代训练 loss，Q2 / Q10）
 
-### 3. 机制可解释性（双头拟合误差与跨种子模态权重收敛）
+![机制诊断图](figures/fig3_mechanism_interpretability.png)
 
-![机制可解释性图](figures/fig3_mechanism_interpretability.png)
+- 在同一批 M5 评测轨迹（首触前 12 帧）上，旧图 3 展示的训练批次 loss 不可直接解释为预测精度。改用共同状态留出 MSE（数据见 [results_summary/critic_eval_common_states.csv](results_summary/critic_eval_common_states.csv)）：
+  - `M5 模态融合`：正常工况 MSE **`0.0427`**（低），但高阻工况 MSE **`0.3965`**（均预测 `0.3484` vs 真标签 `0.8683`，**明显低估**）。
+  - `M5 固定中点`：正常 `0.2165`、高阻 **`0.1817`**（与单头 `PCPO 0.1895`、`PPO-Lag 0.1866` 相近）。
+- 右图模态权重 $\sigma_m$ 含非对称惩罚先验，且触底态样本不足全程保持 `0.50`。
 
-- **Cost Critic 拟合误差显著降低**：双种子末轮 `m5_ours` 拟合损失 **`0.035`**，相对单头 `m5_pcpo`（`0.061`）下降 **`42.0%`**。
-- **物理一致的跨种子模态分化**：两个完全独立种子下，模态权重 $\sigma_m$ 均自动稳定分化为**自由/滑动 `0.08–0.13`（偏乐观）**、**卡滞 `0.86–0.88`（偏悲观）**。
+### 4. 跨批次尖峰对照（补齐全部 4 工况）与分种子有效能耗（Q12 / Q15）
 
----
+![跨批次对照与分种子有效能耗](figures/fig5_vanilla_and_energy.png)
 
-## 三、目录结构
-
-```text
-SafeManifold-RL/
-├── p10/rl_pilot/                  # 核心实现：manifold.py / policy.py / physics.py / run.py / launch.py / setup.py / verify.py
-│   └── results/                   # 已核验轻量化归档（仅 CSV/JSON/MD，无 GB 级 .npz）
-│       ├── formal_m5_drawer/      # 主正式双种子结果 (1,320 回合)
-│       ├── formal_press/          # 旧 7,104 参数双种子按按钮对照 (1,440 回合)
-│       ├── manifold4_press_pilot/ # 6 参数单边流形按按钮先导 (504 回合)
-│       ├── manifold4_drawer_pilot/# 6 参数单边流形关抽屉先导 (504 回合)
-│       ├── manifold3_press_pilot/ # 6 参数双边流形按按钮先导 (408 回合)
-│       └── drawer_pilot/          # 旧 7,104 参数关抽屉先导 (312 回合)
-├── p1/ p2/ p3/ p4/ p5/ p6/ p7/ p8/ p9/ p10/  # 最小运行时依赖闭包（无历史垃圾数据）
-├── vendor/                        # 内置外部依赖模块与轻量预训练权重 (~2.5 MB)
-│   ├── encoder_v1/                # 接触模态编码器 + LOTO 预训练权重
-│   ├── src/fyp_safe_rl/           # 模态定义
-│   └── v6_src/fyp_v6/             # 接触流形工具
-├── diagnostics/                   # 模态校准 profile (.pt)
-├── scripts/
-│   ├── check_env.py               # 一键环境与外部权重检查
-│   └── reproduce_all.py           # Level 1 一键 SHA-256 校验、统计复算与出图
-├── figures/                       # fig1 ~ fig5（300 DPI）
-├── results_summary/               # VERIFIED_TABLES.md（自动生成）
-└── docs/ENERGY_OPTIMIZATION_PLAN.md  # 下一阶段能耗误差校准设计方案（尚未接入代码）
-```
+- **全部 4 工况完整展示**：除前 3 个工况外，已如实补齐此前遗漏的**关抽屉·高阻**反向结果（旧 PCPO `15.75 N`、旧 PPO-Lag `16.34 N`、M5 `19.04 N`），并明确标注样本量与训练轮次差异。
+- **单位安全能耗 `E/safe`**：合并为 M5 `263.1 J` vs PPO-Lag `285.0 J`，但**按种子拆分排序反转**（`seed0`: `299.9` vs `254.0 J`；`seed1`: `234.7` vs `326.2 J`），且当前电耗公式尚未标定，不能单独证明控制本身节能。
 
 ---
 
-## 四、三级复现指南
+## 三、P0 审计修复与可复现验证（回应 `issue.md` 第四、五节）
 
-### 前置自检（任何级别先跑这一条）
+- 逐条响应表见：[docs/AUDIT_RESPONSE.md](docs/AUDIT_RESPONSE.md)
+- 20 批历史 `formal_m5_drawer` 回放回归报告见：[results_summary/P0_REPLAY_REGRESSION.md](results_summary/P0_REPLAY_REGRESSION.md)
+- 已补齐全部 5 个开源复现阻断文件：`p10/dev/windows/{close_drawer,press}/windows.json`、`p6/geometry/dimensions.json`、`p9/advance/weights/*.pt`、`p8/vector/weights/*_replay.pt`，并让 `p6/geometry/assets.py` 支持 `LABUTOPIA_DIR` / `PANDA_ASSET_DIR` 环境变量。
+- **注意**：`p10/rl_pilot/results/formal_m5_drawer/frozen.json` 保留历史原始归档未改动；新复现与 P1 正交消融均使用独立的仓库相对路径配置（`repro_fast_drawer`、`p1_drawer_ablation`）。
+
+---
+
+## 四、目录结构与三级复现指南
+
+### 前置自检
 
 ```bash
 python scripts/check_env.py
 ```
 
-### Level 1：离线复现全部 SHA-256 校验、统计检验与图表（约 10 秒，无需 Isaac Sim）
-
-依赖：`numpy`, `pandas`, `scipy`, `matplotlib`。
+### Level 1：离线严格复现（约 10 秒，无需 Isaac Sim）
 
 ```bash
-python -B scripts/reproduce_all.py
+python -B scripts/reproduce_all.py      # 严格 SHA-256 校验（缺失/篡改即报错）+ 复算表 + 重画 fig1/2/3/5
+python -B scripts/test_p0_regression.py # P0 阻断项 + 原子回滚测试（若挂有原轨迹则另跑 20 批历史回放）
 ```
 
-将自动完成：
-1. 对全部 6 个归档实验目录执行 SHA-256 完整性校验；
-2. 重新计算多阈值统计表及配对 Wilcoxon / McNemar 检验并写入 `results_summary/VERIFIED_TABLES.md`；
-3. 重新生成 `figures/fig1_cdf_peak_force.png`、`fig2_main_and_ablation.png`、`fig3_mechanism_interpretability.png`、`fig5_vanilla_and_energy.png`。
-
-### Level 2 / Level 3 外部大文件与环境配置
-
-由于仿真器与视觉 DP 权重体积较大（不入 Git），从零训练复现需先准备以下外部依赖并设置环境变量：
+### Level 2 / Level 3 外部依赖环境变量
 
 | 环境变量 | 说明 | 大小 / 示例 |
 |---|---|---|
 | `LABUTOPIA_DIR` | LabUtopia 仿真工程路径（含 `main.py`） | `/path/to/v8_labutopia/LabUtopia` |
 | `PANDA_ASSET_DIR` | 机械臂与柜子 USD 资产目录（含 `f5.1.usd`, `cabinet.usd`） | `/path/to/v8_labutopia/panda` |
-| `DP_WEIGHTS_DIR` | 冻结视觉 DP 权重目录（下含 `close_drawer/`、`press/`，各自含 `policy.ckpt`, `policy.yaml`, `normalize.ckpt`） | 约 `1.4 GB × 2` |
-| `PYTHON_BIN` | 安装了 Isaac Sim + PyTorch 的 Python 解释器路径 | `/path/to/env/bin/python` |
+| `DP_WEIGHTS_DIR` | 冻结视觉 DP 权重目录（下含 `close_drawer/`、`press/`） | 约 `1.4 GB × 2` |
+| `PYTHON_BIN` | Isaac Sim + PyTorch Python 解释器路径 | `/path/to/env/bin/python` |
 
-```bash
-export LABUTOPIA_DIR=/path/to/LabUtopia
-export PANDA_ASSET_DIR=/path/to/panda
-export DP_WEIGHTS_DIR=/path/to/dp_weights
-export PYTHON_BIN=/path/to/env/bin/python
-python scripts/check_env.py   # 确认 Level 2/3 显示 READY
-```
-
-### Level 2：快速单种子从零自训复现（348 回合，约 1.5–2 小时）
-
-仅跑 `seed0` 的 3 个核心组（`guide`、`m5_ours`、`m5_pcpo`），验证代码可直接从零复现降力与 $\sigma_m$ 分化：
+### Level 2：快速单种子从零自训复现（`repro_fast_drawer`，348 回合）
 
 ```bash
 $PYTHON_BIN -B -m p10.rl_pilot.run repro_fast_drawer
 $PYTHON_BIN -B -m p10.rl_pilot.verify repro_fast_drawer
 ```
 
-### Level 3：完整双种子正式复现（1,320 回合，约 7 小时）
+### P1 正交消融（`p1_drawer_ablation`：共享锁定评测布局，2 种子 × 10 组）
+
+已预置 `raw_dp`、`guide`、`vanilla_pcpo`、`vanilla_ppo_lag`、`p1_pcpo`、`p1_ppo_lag`、`p1_dual_mid`、`p1_modal_only`、`p1_margin_only`、`p1_full`：
 
 ```bash
-$PYTHON_BIN -B -m p10.rl_pilot.run formal_m5_drawer
-$PYTHON_BIN -B -m p10.rl_pilot.verify formal_m5_drawer
+$PYTHON_BIN -B -m p10.rl_pilot.run p1_drawer_ablation
+$PYTHON_BIN -B -m p10.rl_pilot.verify p1_drawer_ablation
 ```
-
-> 提示：若在已有 `results/formal_m5_drawer/` 归档目录上从零重跑，请先备份或清空该子目录中的 `frozen.json` / CSV，避免触发防覆盖校验（`run.py` 默认支持断点续跑）。
 
 ---
 
-## 五、当前阶段边界与下一步计划（诚实说明）
+## 五、下一步计划（P1 / P2）
 
-为避免过度宣称，以下当前尚未解决/尚未完成的点已明确列出：
-
-1. **对同流形 `PPO-Lag` 的 `10 N` 严阈值与尾部优势尚不显著**：在 `formal_m5_drawer` 上，`m5_ours` 在 `12 N` 处大幅领先 `PPO-Lag`（`69.4%` vs `44.4%`），但高阻 `10 N` 下扰动峰值中位差为 `-0.61 N`（`p = 0.2030`），且 `CVaR-20%`（`15.60 N` vs `14.04 N`）略高。诊断发现原因之一是 `m5_ours` 接近速度权重偶现负值（撞击前加速）且自由态 $\sigma_0 \approx 0.08$ 对瞬时首步冲击预警不足；后续计划加接近单调约束与预接触保守下界修复。
-2. **成功率轻微回落**：高阻扰动下 `m5_ours` 成功率为 `31/36`（`guide` 为 `36/36`）。
-3. **同版双种子按按钮实验待补齐**：目前按按钮仅包含上一版（v4）单种子先导结果（`manifold4_press_pilot`），同版 `formal_m5_press` 尚待完成。
-4. **自由空间系统辨识与残差能耗校准尚未接入训练代码**：现有 `estimated_J` 仍使用未标定标准功率公式，因此 `m5_ours` 关抽屉估算能耗（`142.5 J`）暂高于 `guide`（`133.1 J`）；完整闭环设计见 [docs/ENERGY_OPTIMIZATION_PLAN.md](docs/ENERGY_OPTIMIZATION_PLAN.md)。
+1. **P1**：运行 `p1_drawer_ablation`（在相同共享锁定布局、相同预算下独立拆分“双头 / 模态融合 / 分歧裕量 / 无流形 / 裸 DP”的真实闭环贡献）。
+2. **P2**：将同版算法扩展至 `press`，补充未见动力学参数泛化测试与基于真机辨识数据的能耗残差校准（设计见 [docs/ENERGY_OPTIMIZATION_PLAN.md](docs/ENERGY_OPTIMIZATION_PLAN.md)）。

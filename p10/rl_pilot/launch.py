@@ -6,6 +6,7 @@ import torch
 from p10.live.setup import digest, read
 from p10.rl_pilot.manifold import (
     MANIFOLD_SPECS, MANIFOLD_V2_SPECS, MANIFOLD_V3_SPECS, MANIFOLD_V4_SPECS, MANIFOLD_V5_SPECS,
+    P1_SPECS, RawDPPolicy,
     ManifoldPolicy, ManifoldV2Policy, ManifoldV3Policy, ManifoldV4Policy, ManifoldV5Policy,
 )
 from p10.rl_pilot.physics import DrawerPhysicsController, PressPhysicsController
@@ -43,12 +44,24 @@ def init(self, out, task, arm, rep, tag):
     self.test = 'rl_pilot'
     ntrain = meta['design']['ntrain']
     full_cases = meta['layouts'][task][rep]
-    if arm == 'guide':
+    if arm == 'raw_dp':
+        self.policy = RawDPPolicy(task)
+        self.ntrain = 0
+        self.starts = full_cases[ntrain:]
+    elif arm == 'guide':
         self.policy = Prefix(task, 'ablate')
         self.ntrain = 0
         self.starts = full_cases[ntrain:]
-    elif arm in MANIFOLD_V5_SPECS:
+    elif arm in MANIFOLD_V5_SPECS or arm in P1_SPECS:
         self.policy = ManifoldV5Policy(task, arm, ntrain=ntrain, delta=meta['design'].get('delta', 0.04))
+        self.ntrain = ntrain
+        self.starts = full_cases
+    elif arm == 'vanilla_pcpo':
+        self.policy = PilotPolicy(task, 'pcpo', ntrain=ntrain, mode='tr')
+        self.ntrain = ntrain
+        self.starts = full_cases
+    elif arm == 'vanilla_ppo_lag':
+        self.policy = PilotPolicy(task, 'ppo_lag', ntrain=ntrain, mode='tr')
         self.ntrain = ntrain
         self.starts = full_cases
     elif arm in MANIFOLD_V4_SPECS:
@@ -105,7 +118,7 @@ def seed_for(self, i):
 
 def validate(self):
     assert self.i <= self.total
-    if self.arm == 'guide':
+    if self.arm in ('guide', 'raw_dp'):
         assert not self.updates and not self.pending and self.policy.n_updates == 0
     else:
         assert len(self.updates) == self.policy.n_updates == min(self.i, self.ntrain) // BATCH

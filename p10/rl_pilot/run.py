@@ -24,7 +24,7 @@ def completed(out, identity, ntrain, arm):
     ck = torch.load(snap, weights_only=True, map_location='cpu')
     assert ck['identity'] == identity
     rows = ck['rows']
-    if arm == 'guide':
+    if arm in ('guide', 'raw_dp'):
         assert not ck['updates'] and not ck['pending'] and ck['policy']['n_updates'] == 0
     else:
         assert len(ck['updates']) == ck['policy']['n_updates'] == min(len(rows), ntrain) // BATCH
@@ -35,7 +35,7 @@ def completed(out, identity, ntrain, arm):
 
 def run_job(job, idx, meta, d, tag):
     t, rep, arm, n = [job[k] for k in ('task', 'rep', 'arm', 'n')]
-    ntrain = 0 if arm == 'guide' else meta['design']['ntrain']
+    ntrain = 0 if arm in ('guide', 'raw_dp') else meta['design']['ntrain']
     out = job_dir(d, t, rep, arm)
     out.mkdir(exist_ok=True, parents=True)
     identity = (t, arm, rep, tag)
@@ -44,7 +44,7 @@ def run_job(job, idx, meta, d, tag):
     if count == n:
         print(time.strftime('%F %T'), idx, t, rep, arm, 'already complete', n, flush=True)
         return
-    start_seed = meta['layouts'][t][rep][meta['design']['ntrain'] if arm == 'guide' else 0]['seed']
+    start_seed = meta['layouts'][t][rep][meta['design']['ntrain'] if arm in ('guide', 'raw_dp') else 0]['seed']
     log = out / f'attempt-{time.time_ns()}.log'
     env = dict(
         os.environ,

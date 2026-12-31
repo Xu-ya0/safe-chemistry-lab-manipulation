@@ -70,6 +70,29 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def verify_study_dir(sd: Path):
+    vf = sd / 'verified.json'
+    assert vf.is_file(), f'Missing {vf}'
+    meta = json.loads(vf.read_text(encoding='utf-8'))
+    records = meta.get('records', {})
+    assert records, f'Empty records in {vf}'
+    missing = []
+    mismatched = []
+    for rel, expected in records.items():
+        fp = sd / rel
+        if not fp.is_file():
+            missing.append(rel)
+            continue
+        actual = sha256(fp)
+        if actual != expected:
+            mismatched.append((rel, actual, expected))
+    if missing or mismatched:
+        raise AssertionError(
+            f'SHA-256 check FAILED for {sd.name}: missing={missing}, mismatched={mismatched}'
+        )
+    return meta.get('n'), len(records), len(records)
+
+
 def verify_archived_hashes():
     studies = [
         'formal_m5_drawer',
@@ -81,18 +104,8 @@ def verify_archived_hashes():
     ]
     report = []
     for st in studies:
-        sd = RESULTS / st
-        vf = sd / 'verified.json'
-        assert vf.is_file(), f'Missing {vf}'
-        meta = json.loads(vf.read_text(encoding='utf-8'))
-        checked = 0
-        for rel, expected in meta.get('records', {}).items():
-            fp = sd / rel
-            if fp.is_file():
-                actual = sha256(fp)
-                assert actual == expected, f'SHA-256 mismatch in {st}/{rel}: {actual} != {expected}'
-                checked += 1
-        report.append((st, meta.get('n'), checked, len(meta.get('records', {}))))
+        n, ck, tot = verify_study_dir(RESULTS / st)
+        report.append((st, n, ck, tot))
     return report
 
 
@@ -212,15 +225,73 @@ def write_verified_tables(hash_report):
     def rel_pct(a, b):
         return (a - b) / b * 100.0
 
-    lines += [
-        '',
-        '> **诚实说明**：在 `formal_m5_drawer` 上，`m5_ours` 的扰动峰值力相对 `guide`、`m5_ablate`、`m5_pcpo` 均显著降低（`p <= 0.0039`）；相对同流形 `m5_ppo_lag` 的中位差为 `-0.61 N`（`p = 0.2030`，尚未显著），且安全通过率 McNemar 检验均未达 `p < 0.05`（对 `guide` 为 `p = 0.0703`）。能耗口径说明：**不剔除超时回合**，在合并 72 回合上计算抗作弊指标「单位安全达标能耗 `E_total / N_safe`」，`m5_ours` 为 **`' + f"{e_safe_map['m5_ours']:.1f}" + ' J/次`**，相对 `m5_ppo_lag`（`' + f"{e_safe_map['m5_ppo_lag']:.1f}" + '` J，`'+f"{rel_pct(e_safe_map['m5_ours'], e_safe_map['m5_ppo_lag']):+.1f}%" + '`）、`m5_pcpo`（`' + f"{e_safe_map['m5_pcpo']:.1f}" + '` J，`'+f"{rel_pct(e_safe_map['m5_ours'], e_safe_map['m5_pcpo']):+.1f}%" + '`）、`guide`（`' + f"{e_safe_map['guide']:.1f}" + '` J，`'+f"{rel_pct(e_safe_map['m5_ours'], e_safe_map['guide']):+.1f}%" + '`）与 `m5_ablate`（`' + f"{e_safe_map['m5_ablate']:.1f}" + '` J，`'+f"{rel_pct(e_safe_map['m5_ours'], e_safe_map['m5_ablate']):+.1f}%" + '`）均下降 **5.1%–9.4%**；若单看成功回合均能耗 `E(succ)`，各组集中在 `126.1–127.6 J`。',
-        '',
-        '## 4. 主对照：无流形原生高维 PCPO / PPO-Lag vs 6 参数流形 Ours',
-        '',
-        '| 实验来源 | 任务 / 配置 | 方法 | 合并安全数 | 高阻 CVaR-20% (N) | 高阻 Max (N) | 正常 Max (N) | 单位安全能耗 E/safe (J) |',
-        '|---|---|---|---:|---:|---:|---:|---:|',
-    ]
+        lines += [
+            '',
+            '## 4. 首触 vs 持续接触 vs 全程超限分解（`Q1`，高阻扰动 n=36/组）',
+            '',
+            '| 方法 | 首触当帧超限 | 首触起 12 帧内超限 | 全程超限 | 10 N 安全成功 | 12 N 成功且达标 | 13 N 成功且达标 |',
+            '|---|---:|---:|---:|---:|---:|---:|',
+        ]
+        fc_path = SUM_DIR / 'first_contact_analysis.csv'
+        if fc_path.is_file():
+            fc_df = pd.read_csv(fc_path)
+            fc_p = fc_df[fc_df['regime'] == 'perturb']
+            for arm in arms:
+                g_fc = fc_p[fc_p['arm'] == arm]
+                g_ev = p_df[p_df['arm'] == arm]
+                s12 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 12.0)).sum())
+                s13 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 13.0)).sum())
+                lines.append(
+                    f"| {labels[arm]} | {int(g_fc['fc_over'].sum())}/36 | {int(g_fc['win12_over'].sum())}/36 | "
+                    f"{int(g_fc['full_over'].sum())}/36 | {int(g_fc['safe'].sum())}/36 | {s12}/36 | {s13}/36 |"
+                )
+        lines += [
+            '',
+            '## 5. 共同状态 Critic 留出 MSE（`Q2`，M5 评测轨迹首触前 12 帧）',
+            '',
+            '| 预测器 | 正常工况 MSE ↓ | 高阻扰动 MSE ↓ | 正常均预测 / 真标签 | 高阻均预测 / 真标签 |',
+            '|---|---:|---:|---:|---:|',
+        ]
+        cr_path = SUM_DIR / 'critic_eval_common_states.csv'
+        if cr_path.is_file():
+            cr_df = pd.read_csv(cr_path)
+            c_names = {
+                'pcpo_single': 'PCPO 单头',
+                'ppo_lag_single': 'PPO-Lag 单头',
+                'm5_midpoint': 'M5 双头固定中点',
+                'm5_modal_fusion': 'M5 模态融合',
+            }
+            for pk, pn in c_names.items():
+                gn = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'normal')]
+                gp = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'perturb')]
+                lines.append(
+                    f"| {pn} | {gn['mse'].mean():.4f} | {gp['mse'].mean():.4f} | "
+                    f"{gn['mean_pred'].mean():.4f} / {gn['mean_label'].mean():.4f} | "
+                    f"{gp['mean_pred'].mean():.4f} / {gp['mean_label'].mean():.4f} |"
+                )
+        lines += [
+            '',
+            '## 6. 按种子拆分单位安全达标能耗（`Q15`，保留全部超时回合）',
+            '',
+            '| 种子 | Guide E/safe (J) | PCPO E/safe (J) | PPO-Lag E/safe (J) | Ablate E/safe (J) | M5 Ours E/safe (J) |',
+            '|---|---:|---:|---:|---:|---:|',
+        ]
+        for rep in (0, 1):
+            vals = []
+            for arm in ['guide', 'm5_pcpo', 'm5_ppo_lag', 'm5_ablate', 'm5_ours']:
+                gr = df_d[(df_d['rep'] == rep) & (df_d['arm'] == arm)]
+                vals.append(f"{gr['estimated_J'].sum() / int(gr['safe'].sum()):.1f}")
+            lines.append(f'| seed{rep} | ' + ' | '.join(vals) + ' |')
+
+        lines += [
+            '',
+            '> **诚实说明**：在 `formal_m5_drawer` 上，`m5_ours` 最稳健的信号是**高阻首触当帧超限显著下降**（`7/36` vs `PCPO 23/36`、`PPO-Lag 29/36`、`Guide 31/36`）；但首触前 12 帧全部判为 Free（mode=0），因此**不能**归因于卡滞态悲观权重。共同状态 MSE 显示模态融合在正常工况准确（`0.0427`），但在高阻工况明显低估（`0.3965`）。单位安全能耗 `E/safe` 合并为 `263.1 J`（`PPO-Lag 285.0 J`），但**分种子排序反转**（`seed0: 299.9 vs 254.0`；`seed1: 234.7 vs 326.2`）。详见 `issue.md` 与 `docs/AUDIT_RESPONSE.md`。',
+            '',
+            '## 7. 跨批次架构对照：无流形原生高维基线 vs 6 参数流形 Ours（含全部 4 工况）',
+            '',
+            '| 实验来源 | 任务 / 配置 | 方法 | 合并安全数 | 高阻 CVaR-20% (N) | 高阻 Max (N) | 正常 Max (N) | 单位安全能耗 E/safe (J) |',
+            '|---|---|---|---:|---:|---:|---:|---:|',
+        ]
     df_fp = pd.read_csv(RESULTS / 'formal_press/eval_episodes.csv')
     df_dp = pd.read_csv(RESULTS / 'drawer_pilot/eval_episodes.csv')
     df_p4 = pd.read_csv(RESULTS / 'manifold4_press_pilot/eval_episodes.csv')
@@ -403,25 +474,27 @@ def make_fig2_main_and_ablation(paired_pvals):
     ax.set_ylim(0, 21.0)
     ax.set_title('B. 关抽屉同流形消融（高阻 n=36，配对 Wilcoxon）', fontsize=11.4, fontweight='bold', pad=10)
 
-    # Panel C: Strict 10 N vs Hardware 12 N pass rate on formal_m5_drawer perturb
+    # Panel C: Unified safe-success definitions (BOTH 10 N & 12 N require success==1 AND peak<=T; Q6)
     ax = axes[1, 0]
     style_axes(ax)
     xc = np.arange(len(arm_order))
-    wc = 0.36
-    r10 = [new_p[new_p['arm'] == a]['safe'].mean() * 100.0 for a in arm_order]
-    r12 = [(new_p[new_p['arm'] == a]['peak'] <= 12.0).mean() * 100.0 for a in arm_order]
-    b10 = ax.bar(xc - wc / 2, r10, wc, label='10 N 严安全通过率 (safe)', color='#0284C7', edgecolor='white', zorder=3)
-    b12 = ax.bar(xc + wc / 2, r12, wc, label='12 N 硬件安全线 (peak ≤ 12 N)', color='#16A34A', edgecolor='white', zorder=3)
-    for bars in (b10, b12):
+    wc = 0.27
+    r10 = [((new_p[new_p['arm'] == a]['success'] == 1) & (new_p[new_p['arm'] == a]['peak'] <= 10.0)).mean() * 100.0 for a in arm_order]
+    r12 = [((new_p[new_p['arm'] == a]['success'] == 1) & (new_p[new_p['arm'] == a]['peak'] <= 12.0)).mean() * 100.0 for a in arm_order]
+    r13 = [((new_p[new_p['arm'] == a]['success'] == 1) & (new_p[new_p['arm'] == a]['peak'] <= 13.0)).mean() * 100.0 for a in arm_order]
+    b10 = ax.bar(xc - wc, r10, wc, label='10 N 成功且达标', color='#0284C7', edgecolor='white', zorder=3)
+    b12 = ax.bar(xc,      r12, wc, label='12 N 成功且达标', color='#16A34A', edgecolor='white', zorder=3)
+    b13 = ax.bar(xc + wc, r13, wc, label='13 N 成功且达标', color='#64748B', edgecolor='white', zorder=3)
+    for bars in (b10, b12, b13):
         for b in bars:
             h = b.get_height()
-            ax.text(b.get_x() + b.get_width() / 2, h + 1.4, f'{h:.1f}%', ha='center', va='bottom', fontsize=7.8, fontweight='bold')
+            ax.text(b.get_x() + b.get_width() / 2, h + 1.2, f'{h:.0f}%', ha='center', va='bottom', fontsize=6.8, fontweight='bold')
     ax.set_xticks(xc)
     ax.set_xticklabels(arm_labels, fontsize=9.2, fontweight='bold')
-    ax.set_ylabel('回合占比 (%)', fontsize=10.0)
-    ax.set_ylim(0, 88)
-    ax.set_title('C. 关抽屉高阻双阈值通过率（n=36/组）', fontsize=11.4, fontweight='bold', pad=10)
-    ax.legend(loc='upper left', fontsize=8.4, frameon=True, facecolor='white', edgecolor='#CBD5E1')
+    ax.set_ylabel('成功且力达标占比 (%)', fontsize=10.0)
+    ax.set_ylim(0, 86)
+    ax.set_title('C. 统一口径多阈值安全成功率（高阻 n=36，含任务完成要求）', fontsize=10.8, fontweight='bold', pad=10)
+    ax.legend(loc='upper left', fontsize=8.0, frameon=True, facecolor='white', edgecolor='#CBD5E1')
 
     # Panel D: manifold4_press_pilot tail risk (CVaR-20% & max peak)
     ax = axes[1, 1]
@@ -468,40 +541,35 @@ def make_fig3_mechanism():
     fig.patch.set_facecolor('white')
     fig.subplots_adjust(left=0.068, right=0.968, top=0.79, bottom=0.145, wspace=0.23)
 
-    # Panel A: Dual-Head vs Single-Head Critic Loss (mean across 2 seeds)
+    # Panel A: Common-state held-out pre-first-contact 12-frame Critic MSE (Q2 honest evaluation!)
     ax = axes[0]
-    style_axes(ax, grid_axis='both')
-    loss_specs = [
-        ('m5_ours',    'Ours (模态双头 Expectile)',   '#16A34A', '-',  2.4, 'o'),
-        ('m5_ablate',  'Ablate (去模态双头)',         '#9333EA', '--', 1.8, 's'),
-        ('m5_pcpo',    'PCPO (单头 Cost Critic)',     '#2563EB', '-.', 2.0, '^'),
-        ('m5_ppo_lag', 'PPO-Lag (单头 Cost Critic)',  '#E67E22', ':',  2.0, 'D'),
-    ]
-    for arm, lab, col, ls, lw, mk in loss_specs:
-        sub = df[df['arm'] == arm].groupby('update')['loss']
-        u = sub.mean().index.to_numpy()
-        mu = sub.mean().to_numpy()
-        sd = sub.std(ddof=0).to_numpy()
-        ax.plot(u, mu, color=col, linestyle=ls, linewidth=lw, marker=mk, markersize=5.0, label=lab, zorder=4)
-        ax.fill_between(u, mu - sd, mu + sd, color=col, alpha=0.10, zorder=2)
-
-    final_ours = df[(df['arm'] == 'm5_ours') & (df['update'] == 10)]['loss'].mean()
-    final_pcpo = df[(df['arm'] == 'm5_pcpo') & (df['update'] == 10)]['loss'].mean()
-    red = (final_ours - final_pcpo) / final_pcpo * 100.0
+    style_axes(ax, grid_axis='y')
+    cr_df = pd.read_csv(SUM_DIR / 'critic_eval_common_states.csv')
+    c_order = ['pcpo_single', 'ppo_lag_single', 'm5_midpoint', 'm5_modal_fusion']
+    c_labels = ['PCPO\n单头', 'PPO-Lag\n单头', 'M5 双头\n固定中点', 'M5 双头\n模态融合']
+    xc = np.arange(len(c_order))
+    wc = 0.36
+    mse_n = [cr_df[(cr_df['predictor'] == k) & (cr_df['regime'] == 'normal')]['mse'].mean() for k in c_order]
+    mse_p = [cr_df[(cr_df['predictor'] == k) & (cr_df['regime'] == 'perturb')]['mse'].mean() for k in c_order]
+    bn = ax.bar(xc - wc / 2, mse_n, wc, label='正常工况 MSE ↓', color='#2563EB', edgecolor='white', zorder=3)
+    bp = ax.bar(xc + wc / 2, mse_p, wc, label='高阻扰动 MSE ↓', color='#DC2626', edgecolor='white', zorder=3)
+    for bars in (bn, bp):
+        for b in bars:
+            h = b.get_height()
+            ax.text(b.get_x() + b.get_width() / 2, h + 0.008, f'{h:.3f}', ha='center', va='bottom', fontsize=8.0, fontweight='bold')
     ax.annotate(
-        f'末轮 Critic 损失\n{final_ours:.3f} vs {final_pcpo:.3f}\n({red:.1f}%)',
-        xy=(10, final_ours), xytext=(6.2, 0.0445),
-        fontsize=8.3, color='#064E3B', fontweight='bold',
-        bbox=dict(boxstyle='round,pad=0.32', fc='#ECFDF5', ec='#6EE7B7', lw=1.0),
-        arrowprops=dict(arrowstyle='->', color='#059669', lw=1.2),
-        zorder=6,
+        '高阻明显低估\n(pred 0.35 vs y 0.87)',
+        xy=(3 + wc / 2, mse_p[3]), xytext=(2.2, 0.36),
+        ha='center', va='bottom', fontsize=7.6, color='#991B1B', fontweight='bold',
+        bbox=dict(boxstyle='round,pad=0.25', facecolor='#FEF2F2', edgecolor='#FCA5A5', lw=0.9),
+        arrowprops=dict(arrowstyle='->', color='#DC2626', lw=1.0),
     )
-    ax.set_xticks(range(1, 11))
-    ax.set_xlabel('训练更新轮次 (每轮 12 回合)', fontsize=10.5)
-    ax.set_ylabel('Cost Critic 拟合损失 (双种子均值 ± SD)', fontsize=10.2)
-    ax.set_ylim(0.026, 0.081)
-    ax.set_title('A. 双头 vs 单头 Cost Critic 训练拟合误差', fontsize=11.6, fontweight='bold', pad=10)
-    ax.legend(loc='upper left', ncol=2, fontsize=7.6, frameon=True, facecolor='white', edgecolor='#CBD5E1')
+    ax.set_xticks(xc)
+    ax.set_xticklabels(c_labels, fontsize=9.2, fontweight='bold')
+    ax.set_ylabel('共同状态 MSE（首触前 12 帧）↓', fontsize=10.0)
+    ax.set_ylim(0, 0.48)
+    ax.set_title('A. 共同状态留出 MSE（取代不可比的训练 loss）', fontsize=11.1, fontweight='bold', pad=10)
+    ax.legend(loc='upper left', fontsize=8.3, frameon=True, facecolor='white', edgecolor='#CBD5E1')
 
     # Panel B: Cross-seed modal weight sigma_m convergence for m5_ours
     ax = axes[1]
@@ -536,13 +604,13 @@ def make_fig3_mechanism():
 
     fig.text(
         0.5, 0.935,
-        '机制可解释性验证：双头风险估计与模态权重跨种子收敛（formal_m5_drawer）',
-        ha='center', va='center', fontsize=15.0, fontweight='bold', color='#0F172A',
+        '机制诊断：共同状态 Critic 校准误差与模态权重分化（formal_m5_drawer）',
+        ha='center', va='center', fontsize=14.6, fontweight='bold', color='#0F172A',
     )
     fig.text(
         0.5, 0.875,
-        '两个完全独立的随机种子下均零跳过收敛，并稳定分化出物理一致的风险融合权重（卡滞重悲观防低估，自由/滑动重乐观防保守）',
-        ha='center', va='center', fontsize=9.8, color='#475569',
+        'A 为同批 M5 评测状态上的真实 MSE（暴露高阻低估风险）；B 含非对称模态惩罚先验，触底态样本不足保持 0.50',
+        ha='center', va='center', fontsize=9.5, color='#475569',
     )
     fig.savefig(FIG_DIR / 'fig3_mechanism_interpretability.png', dpi=300, facecolor='white')
     plt.close(fig)
@@ -558,99 +626,90 @@ def make_fig5_vanilla_and_energy():
     fig.patch.set_facecolor('white')
     fig.subplots_adjust(left=0.065, right=0.968, top=0.79, bottom=0.155, wspace=0.22)
 
-    # Panel A: Vanilla high-dim non-manifold PCPO / PPO-Lag vs 6-param unilateral manifold Ours (Max Peak Force)
+    # Panel A: ALL 4 regimes (adding 关抽屉·高阻 per issue.md Q12 — no cherry-picking!)
     ax = axes[0]
     style_axes(ax)
     cats = [
-        '按按钮 · 高阻扰动\n(formal_press vs m4)',
-        '关抽屉 · 正常工况\n(drawer_pilot vs m5)',
-        '按按钮 · 正常工况\n(formal_press vs m4)',
+        '按按钮·高阻\n(formal_press vs m4)',
+        '按按钮·正常\n(formal_press vs m4)',
+        '关抽屉·正常\n(drawer_pilot vs m5)',
+        '关抽屉·高阻\n(drawer_pilot vs m5)',
     ]
     x = np.arange(len(cats))
     w = 0.25
     pcpo_max = [
         df_fp[(df_fp['regime'] == 'perturb') & (df_fp['arm'] == 'pcpo')]['peak'].max(),
-        df_dp[(df_dp['regime'] == 'normal') & (df_dp['arm'] == 'pcpo')]['peak'].max(),
         df_fp[(df_fp['regime'] == 'normal') & (df_fp['arm'] == 'pcpo')]['peak'].max(),
+        df_dp[(df_dp['regime'] == 'normal') & (df_dp['arm'] == 'pcpo')]['peak'].max(),
+        df_dp[(df_dp['regime'] == 'perturb') & (df_dp['arm'] == 'pcpo')]['peak'].max(),
     ]
     lag_max = [
         df_fp[(df_fp['regime'] == 'perturb') & (df_fp['arm'] == 'ppo_lag')]['peak'].max(),
-        df_dp[(df_dp['regime'] == 'normal') & (df_dp['arm'] == 'ppo_lag')]['peak'].max(),
         df_fp[(df_fp['regime'] == 'normal') & (df_fp['arm'] == 'ppo_lag')]['peak'].max(),
+        df_dp[(df_dp['regime'] == 'normal') & (df_dp['arm'] == 'ppo_lag')]['peak'].max(),
+        df_dp[(df_dp['regime'] == 'perturb') & (df_dp['arm'] == 'ppo_lag')]['peak'].max(),
     ]
     ours_max = [
         df_p4[(df_p4['regime'] == 'perturb') & (df_p4['arm'] == 'm4_ours')]['peak'].max(),
-        df_d[(df_d['regime'] == 'normal') & (df_d['arm'] == 'm5_ours')]['peak'].max(),
         df_p4[(df_p4['regime'] == 'normal') & (df_p4['arm'] == 'm4_ours')]['peak'].max(),
+        df_d[(df_d['regime'] == 'normal') & (df_d['arm'] == 'm5_ours')]['peak'].max(),
+        df_d[(df_d['regime'] == 'perturb') & (df_d['arm'] == 'm5_ours')]['peak'].max(),
     ]
     b1 = ax.bar(x - w, pcpo_max, w, label='PCPO (无流形 · 7,104 参数)',    color='#3B82F6', edgecolor='white', zorder=3)
     b2 = ax.bar(x,     lag_max,  w, label='PPO-Lag (无流形 · 7,104 参数)', color='#E67E22', edgecolor='white', zorder=3)
-    b3 = ax.bar(x + w, ours_max, w, label='Ours (6 参数单边流形)',          color='#16A34A', edgecolor='white', zorder=3)
+    b3 = ax.bar(x + w, ours_max, w, label='Ours (6 参数单边残差)',          color='#16A34A', edgecolor='white', zorder=3)
     for bars in (b1, b2, b3):
         for b in bars:
             h = b.get_height()
-            ax.text(b.get_x() + b.get_width() / 2, h + 0.65, f'{h:.2f}', ha='center', va='bottom', fontsize=7.6, fontweight='bold', color='#1E293B')
+            ax.text(b.get_x() + b.get_width() / 2, h + 0.65, f'{h:.1f}', ha='center', va='bottom', fontsize=6.9, fontweight='bold', color='#1E293B')
     ax.axhline(10.0, color='#DC2626', linestyle='--', linewidth=1.1, alpha=0.8, zorder=2)
-    ax.text(2.46, 10.6, '10 N', ha='right', va='bottom', fontsize=8.0, color='#B91C1C', fontweight='bold')
+    ax.text(-0.43, 10.7, '10 N', ha='left', va='bottom', fontsize=7.6, color='#B91C1C', fontweight='bold')
     ax.set_xticks(x)
-    ax.set_xticklabels(cats, fontsize=9.1, fontweight='bold')
+    ax.set_xticklabels(cats, fontsize=8.0, fontweight='bold')
     ax.set_ylabel('最大峰值接触力 Max Peak (N)', fontsize=10.3)
-    ax.set_ylim(0, 51.0)
-    ax.set_title('A. 无流形原生高维基线 vs 6 参数流形 Ours（极端尖峰）', fontsize=11.3, fontweight='bold', pad=10)
-    ax.legend(loc='upper center', ncol=2, fontsize=7.9, frameon=True, facecolor='white', edgecolor='#CBD5E1')
+    ax.set_ylim(0, 52.0)
+    ax.set_title('A. 跨批次对照（全部 4 工况，注意样本量不同）', fontsize=10.8, fontweight='bold', pad=10)
+    ax.legend(loc='upper center', ncol=2, fontsize=7.8, frameon=True, facecolor='white', edgecolor='#CBD5E1')
 
-    # Panel B: Effective Energy per Safe Completion (ALL 72 episodes kept — zero timeout dropping)
+    # Panel B: Effective Energy per Safe Completion — PER-SEED breakdown showing seed reversal (Q15!)
     ax = axes[1]
     style_axes(ax)
     arm_order = ['guide', 'm5_pcpo', 'm5_ppo_lag', 'm5_ablate', 'm5_ours']
-    arm_labels = ['Guide\n(冻结 DP)', 'PCPO\n(单头+流形)', 'PPO-Lag\n(单头+流形)', 'Ablate\n(去模态)', 'Ours\n(模态双头)']
-    arm_cols = ['#64748B', '#2563EB', '#E67E22', '#9333EA', '#16A34A']
-    e_safe = []
-    n_safes = []
-    for arm in arm_order:
-        g = df_d[df_d['arm'] == arm]
-        ns = int(g['safe'].sum())
-        n_safes.append(ns)
-        e_safe.append(float(g['estimated_J'].sum() / ns))
+    arm_labels = ['Guide', 'PCPO', 'PPO-Lag', 'Ablate', 'Ours']
     xb = np.arange(len(arm_order))
-    bars = ax.bar(xb, e_safe, width=0.58, color=arm_cols, edgecolor='white', zorder=3)
-    for b, val, ns in zip(bars, e_safe, n_safes):
-        ax.text(b.get_x() + b.get_width() / 2, val + 4.5, f'{val:.1f} J', ha='center', va='bottom', fontsize=9.0, fontweight='bold', color='#1E293B')
-        ax.text(b.get_x() + b.get_width() / 2, val - 18.0, f'safe\n{ns}/72', ha='center', va='top', fontsize=7.8, fontweight='bold', color='white')
-
-    pct_lag = (e_safe[4] - e_safe[2]) / e_safe[2] * 100.0
-    pct_pcpo = (e_safe[4] - e_safe[1]) / e_safe[1] * 100.0
-    pct_guide = (e_safe[4] - e_safe[0]) / e_safe[0] * 100.0
-    pct_ablate = (e_safe[4] - e_safe[3]) / e_safe[3] * 100.0
-    ax.annotate(
-        f'{pct_lag:.1f}% vs PPO-Lag\n{pct_pcpo:.1f}% vs PCPO\n{pct_guide:.1f}% vs Guide\n{pct_ablate:.1f}% vs Ablate',
-        xy=(4, e_safe[4] + 21), xytext=(3.15, 316),
-        ha='center', va='bottom', fontsize=8.0, fontweight='bold', color='#064E3B',
-        bbox=dict(boxstyle='round,pad=0.32', facecolor='#ECFDF5', edgecolor='#6EE7B7', lw=1.0),
-        arrowprops=dict(arrowstyle='->', color='#059669', lw=1.2),
-        zorder=6,
-    )
+    wb = 0.26
+    es_all = [float(df_d[df_d['arm'] == a]['estimated_J'].sum() / int(df_d[df_d['arm'] == a]['safe'].sum())) for a in arm_order]
+    es_s0  = [float(df_d[(df_d['arm'] == a) & (df_d['rep'] == 0)]['estimated_J'].sum() / int(df_d[(df_d['arm'] == a) & (df_d['rep'] == 0)]['safe'].sum())) for a in arm_order]
+    es_s1  = [float(df_d[(df_d['arm'] == a) & (df_d['rep'] == 1)]['estimated_J'].sum() / int(df_d[(df_d['arm'] == a) & (df_d['rep'] == 1)]['safe'].sum())) for a in arm_order]
+    b0 = ax.bar(xb - wb, es_s0,  wb, label='seed 0 (n=36)', color='#60A5FA', edgecolor='white', zorder=3)
+    b1 = ax.bar(xb,      es_s1,  wb, label='seed 1 (n=36)', color='#F59E0B', edgecolor='white', zorder=3)
+    ba = ax.bar(xb + wb, es_all, wb, label='合并 (n=72)',    color='#16A34A', edgecolor='white', zorder=3)
+    for bars in (b0, b1, ba):
+        for b in bars:
+            h = b.get_height()
+            ax.text(b.get_x() + b.get_width() / 2, h + 4.0, f'{h:.0f}', ha='center', va='bottom', fontsize=7.0, fontweight='bold', color='#1E293B')
     ax.set_xticks(xb)
-    ax.set_xticklabels(arm_labels, fontsize=9.0, fontweight='bold')
+    ax.set_xticklabels(arm_labels, fontsize=9.2, fontweight='bold')
     ax.set_ylabel(r'单位安全达标能耗 $\sum E / N_{\mathrm{safe}}$ (J/次)', fontsize=10.3)
-    ax.set_ylim(0, 385)
-    ax.set_title('B. 关抽屉双种子有效能耗（保留全部 72 回合，零剔除）', fontsize=11.3, fontweight='bold', pad=10)
+    ax.set_ylim(0, 450)
+    ax.set_title('B. 关抽屉单位安全能耗（按种子拆分，暴露排序反转）', fontsize=10.8, fontweight='bold', pad=10)
+    ax.legend(loc='upper left', ncol=3, fontsize=7.9, frameon=True, facecolor='white', edgecolor='#CBD5E1')
     ax.text(
-        0.02, 0.94,
-        '抗作弊口径：计入全部超时回合总电耗\n（单看成功回合各组均约 126–127 J）',
-        transform=ax.transAxes, ha='left', va='top', fontsize=7.9, color='#334155',
-        bbox=dict(boxstyle='round,pad=0.28', facecolor='#F8FAFC', edgecolor='#CBD5E1', lw=0.8),
+        0.5, 0.875,
+        '未标定电耗公式；合并 M5 低于 PPO-Lag (263.1 vs 285.0 J)，但 seed0 反转 (299.9 vs 254.0 J)',
+        transform=ax.transAxes, ha='center', va='top', fontsize=7.5, color='#92400E', fontweight='bold',
+        bbox=dict(boxstyle='round,pad=0.25', facecolor='#FFFBEB', edgecolor='#FCD34D', lw=0.8),
     )
 
     fig.text(
         0.5, 0.935,
-        '主对照与有效能耗分析：无流形高维基线尖峰 vs 单位安全达标能耗',
-        ha='center', va='center', fontsize=15.0, fontweight='bold', color='#0F172A',
+        '跨批次尖峰对照与分种子有效能耗（全部 4 工况 · 零剔除超时）',
+        ha='center', va='center', fontsize=14.8, fontweight='bold', color='#0F172A',
     )
     fig.text(
         0.5, 0.875,
-        '全部为已核验实测数据（零剔除超时回合）| A 标注跨批次原生无流形对照；B 严格同批次双种子 72 回合/组',
-        ha='center', va='center', fontsize=9.7, color='#475569',
+        '按 issue.md Q12/Q15 补齐反向工况（关抽屉高阻）与分种子拆分，如实展示方差与局限',
+        ha='center', va='center', fontsize=9.6, color='#475569',
     )
     fig.savefig(FIG_DIR / 'fig5_vanilla_and_energy.png', dpi=300, facecolor='white')
     plt.close(fig)

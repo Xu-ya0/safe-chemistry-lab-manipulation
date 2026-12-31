@@ -27,7 +27,7 @@ STUDIES = (
     'manifold3_press_pilot', 'manifold3_drawer_pilot',
     'manifold4_press_pilot', 'manifold4_drawer_pilot',
     'formal_m5_drawer', 'formal_m5_press',
-    'repro_fast_drawer',
+    'repro_fast_drawer', 'p1_drawer_ablation',
 )
 ARMS = ['guide', 'ours', 'ablate', 'pcpo', 'ppo_lag']
 TR_ARMS = ['ours_tr', 'ablate_tr']
@@ -67,8 +67,16 @@ def directory(name):
     return D / 'results' / name
 
 
+P1_ARMS = [
+    'raw_dp', 'guide', 'vanilla_pcpo', 'vanilla_ppo_lag',
+    'p1_pcpo', 'p1_ppo_lag', 'p1_dual_mid', 'p1_modal_only', 'p1_margin_only', 'p1_full',
+]
+P1_DRAWER_TRAIN_SEEDS = (44000000, 45000000)
+P1_DRAWER_SHARED_EVAL_SEED = 46000000
+
+
 def sources(paths):
-    return {str(f.resolve().relative_to(U.parent)): digest(f) for f in paths}
+    return {str(f.resolve().relative_to(U)): digest(f) for f in paths}
 
 
 def base_sources():
@@ -979,8 +987,70 @@ def build_repro_fast_drawer(d, make=False):
     return obj
 
 
+def build_p1_drawer_ablation(d, make=False):
+    """P1 orthogonal ablation (issue.md Q9/Q11/Q12/Q13): 2 seeds, SHARED locked eval layout, 10 arms."""
+    avoid = collect_avoid()
+    tr_strata = dict(ordinary=30, deep=10, lip=10, end=10)
+    ev_strata = dict(ordinary=9, deep=3, lip=3, end=3)
+    # Single locked shared held-out eval layout across ALL seeds & ALL arms (issue.md Q13).
+    se = P1_DRAWER_SHARED_EVAL_SEED
+    eval_n, se = sample_strata(ev_strata, se, avoid, task='close_drawer')
+    eval_p, se = sample_strata(ev_strata, se, avoid, task='close_drawer')
+    shared_eval = []
+    for a, b in zip(eval_n, eval_p, strict=True):
+        shared_eval.append(dict(**a, regime='normal', split='eval'))
+        shared_eval.append(dict(**b, regime='perturb', split='eval'))
+    assert len(shared_eval) == FORMAL_M5_NEVAL == 36
+    layouts = []
+    jobs = []
+    for rep, base_seed in enumerate(P1_DRAWER_TRAIN_SEEDS):
+        s = base_seed
+        train_n, s = sample_strata(tr_strata, s, avoid, task='close_drawer')
+        train_p, s = sample_strata(tr_strata, s, avoid, task='close_drawer')
+        train_cases = []
+        for a, b in zip(train_n, train_p, strict=True):
+            train_cases.append(dict(**a, regime='normal', split='train'))
+            train_cases.append(dict(**b, regime='perturb', split='train'))
+        cases = train_cases + list(shared_eval)
+        assert len(cases) == FORMAL_M5_NTRAIN + FORMAL_M5_NEVAL == 156
+        layouts.append(cases)
+        for arm in P1_ARMS:
+            n_eps = FORMAL_M5_NEVAL if arm in ('raw_dp', 'guide') else FORMAL_M5_NTRAIN + FORMAL_M5_NEVAL
+            jobs.append(dict(task='close_drawer', rep=rep, arm=arm, n=n_eps))
+    spec = dict(
+        stage='P10-RL-P1-Drawer-Orthogonal-Ablation',
+        task='close_drawer',
+        reps=[0, 1],
+        shared_eval=True,
+        ntrain=FORMAL_M5_NTRAIN,
+        neval=FORMAL_M5_NEVAL,
+        batch=12,
+        n_updates=FORMAL_M5_NTRAIN // 12,
+        delta=0.04,
+        arms=list(P1_ARMS),
+        perturb=DRAWER_PERTURB,
+    )
+    obj = dict(
+        tag=TAG,
+        version=d.name,
+        learning=True,
+        gate=False,
+        scope='p1-2seed-shared-eval-orthogonal-ablation-close_drawer',
+        jobs=jobs,
+        source=base_sources(),
+        design=spec,
+        layouts={'close_drawer': layouts},
+    )
+    if make:
+        d.mkdir(parents=True, exist_ok=True)
+    fixed(d / 'frozen.json', obj, make)
+    return obj
+
+
 def build(d, make=False):
     assert __debug__ and d == directory(d.name)
+    if d.name == 'p1_drawer_ablation':
+        return build_p1_drawer_ablation(d, make=make)
     if d.name == 'repro_fast_drawer':
         return build_repro_fast_drawer(d, make=make)
     if d.name == 'smoke_switch':
