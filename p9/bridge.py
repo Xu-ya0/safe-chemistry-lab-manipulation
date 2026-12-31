@@ -174,7 +174,8 @@ class Bridge(Session):
         cmd=np.array(action.joint_positions[:8],float)
         a,info=self.policy.step(cmd,q=q,xyz=g-h,progress=dx,forces=f,jac=J,vel=v,tau=tau,
                                 lower=lo,upper=hi,explore=self.training,palm=obs[0],layout=self.layout)
-        action.joint_positions=np.r_[a,a[-1]]
+        if self.arm != 'raw_dp':
+            action.joint_positions=np.r_[a,a[-1]]
         t=info['transition']
         self.prob.append(t['P'].numpy());self.prob0.append(info['context_free'].numpy())
         self.local.append(t['aux'].numpy());self.state_log.append(t['state'].numpy())

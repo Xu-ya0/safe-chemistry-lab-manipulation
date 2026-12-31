@@ -85,6 +85,10 @@ def base_sources():
         for f in ('__init__.py', 'physics.py', 'policy.py', 'manifold.py', 'setup.py', 'launch.py', 'worker.sh', 'run.py', 'verify.py')
     ]
     files.extend([
+        U / 'p9' / 'bridge.py',
+        U / 'p8' / 'check_episode.py',
+        U / 'p3' / 'incident.py',
+        U / 'critic.py',
         U / 'p9' / 'controller.py',
         U / 'p9' / 'direction.py',
         U / 'p8' / 'risk.py',

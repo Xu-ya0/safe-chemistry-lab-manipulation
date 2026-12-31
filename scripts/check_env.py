@@ -68,6 +68,13 @@ def main():
     if w_ok:
         check_item(f'All {len(VENDORED_WEIGHTS)} vendored weights & runtime JSONs', True)
 
+    ok_cpu = check_item('Python >= 3.11', sys.version_info >= (3, 11))
+    for pkg in ('torch', 'gymnasium'):
+        try:
+            __import__(pkg)
+            check_item(f'CPU regression: {pkg}', True)
+        except ImportError as exc:
+            ok_cpu &= check_item(f'CPU regression: {pkg}', False, str(exc))
     print('\n[Level 2/3] Isaac Sim 仿真训练与复现外部依赖：')
     ok_sim = True
     try:
@@ -76,7 +83,7 @@ def main():
         detail = f'torch {torch.__version__}, CUDA={cuda}'
         if cuda:
             detail += f' ({torch.cuda.get_device_name(0)})'
-        ok_sim &= check_item('PyTorch / CUDA', True, detail)
+        ok_sim &= check_item('PyTorch / CUDA', cuda, detail)
     except Exception as e:
         ok_sim &= check_item('PyTorch / CUDA', False, str(e))
 
@@ -102,7 +109,8 @@ def main():
 
     print('\n=== Summary ===')
     print(f'Level 1 (离线复现统计 & 出图): {"READY" if ok_l1 else "MISSING PACKAGES"}')
-    print(f'Level 2/3 (Isaac Sim 从零自训): {"READY" if (ok_sim and w_ok) else "NOT READY (see [MISSING] above)"}')
+    print(f'P0 CPU regression: {"READY" if ok_cpu and w_ok and ok_l1 else "MISSING DEPENDENCIES"}')
+    print(f'Level 2/3 (simulation prerequisites only): {"FILES FOUND" if (ok_sim and w_ok and ok_cpu) else "NOT READY (see [MISSING] above)"}')
     if not ok_sim:
         print('\n提示：配置外部依赖路径示例：')
         print('  export LABUTOPIA_DIR=/path/to/LabUtopia')

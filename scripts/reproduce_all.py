@@ -1,4 +1,4 @@
-"""Level-1 offline reproduction: verify archived SHA-256 hashes, recompute paired tests, and generate Figures 1-3."""
+"""Offline reproduction of historical tables, paired tests and Figures 1, 2, 3 and 5."""
 import ast
 import hashlib
 import json
@@ -72,10 +72,14 @@ def sha256(path: Path) -> str:
 
 def verify_study_dir(sd: Path):
     vf = sd / 'verified.json'
-    assert vf.is_file(), f'Missing {vf}'
+    if not vf.is_file():
+        raise FileNotFoundError(vf)
     meta = json.loads(vf.read_text(encoding='utf-8'))
     records = meta.get('records', {})
-    assert records, f'Empty records in {vf}'
+    required = {'all_episodes.csv', 'eval_episodes.csv', 'eval_summary.csv', 'train_updates.csv',
+                'done.json', 'frozen.json', 'SUMMARY.md'}
+    if set(records) != required:
+        raise ValueError(f'Incomplete records in {vf}')
     missing = []
     mismatched = []
     for rel, expected in records.items():
@@ -93,7 +97,17 @@ def verify_study_dir(sd: Path):
     return meta.get('n'), len(records), len(records)
 
 
+def verify_diagnostics(folder=SUM_DIR):
+    records = json.loads((folder / 'diagnostics.sha256.json').read_text(encoding='utf-8'))
+    if set(records) != {'first_contact_analysis.csv', 'critic_eval_common_states.csv'}:
+        raise ValueError('Incomplete diagnostic manifest')
+    for name, expected in records.items():
+        if sha256(folder / name) != expected:
+            raise ValueError(f'Diagnostic digest mismatch: {name}')
+
+
 def verify_archived_hashes():
+    verify_diagnostics()
     studies = [
         'formal_m5_drawer',
         'formal_press',
@@ -147,10 +161,10 @@ def write_verified_tables(hash_report):
     df_d = pd.read_csv(RESULTS / 'formal_m5_drawer/eval_episodes.csv')
     arms = ['guide', 'm5_pcpo', 'm5_ppo_lag', 'm5_ablate', 'm5_ours']
     labels = {
-        'guide': 'Guide (冻结 DP)',
+        'guide': 'Guide (DP + 公共先验)',
         'm5_pcpo': 'PCPO (单头+流形)',
         'm5_ppo_lag': 'PPO-Lag (单头+流形)',
-        'm5_ablate': 'Ablate (去模态双头)',
+        'm5_ablate': 'Ablate (双头固定中点)',
         'm5_ours': '**Ours (模态双头+流形)**',
     }
 
@@ -164,6 +178,7 @@ def write_verified_tables(hash_report):
     ]
     for st, n, ck, tot in hash_report:
         lines.append(f'| `{st}` | {n} | {ck} / {tot} | PASS |')
+    lines.append('| 两个诊断 CSV（单独清单） | — | 2 / 2 | PASS |')
 
     lines += [
         '',
@@ -175,8 +190,8 @@ def write_verified_tables(hash_report):
         lines += [
             f'### {title}',
             '',
-            '| 方法 | 成功 | 严安全 `<=10N` | `<=12N` 硬件线 | `>15N` 重击 | 均峰值 (N) | 中位 (N) | CVaR-20% (N) | 最大 (N) | E/ep (J) | E(succ) (J) | 单位安全能耗 E/safe (J) |',
-            '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+            '| 方法 | 成功 | 安全成功 10 N | 仅峰值 ≤12 N | 成功且 ≤12 N | 成功且 ≤13 N | >15 N | 均峰值 (N) | 中位 (N) | CVaR-20% (N) | 最大 (N) | E/ep (J) | E(succ) (J) | E/safe (J) |',
+            '|---|' + '---:|' * 13,
         ]
         for arm in arms:
             g = sub[sub['arm'] == arm]
@@ -190,6 +205,7 @@ def write_verified_tables(hash_report):
                 f"| {labels[arm]} | {int(g['success'].sum())}/{n} | "
                 f"{n_safe}/{n} ({g['safe'].mean()*100:.1f}%) | "
                 f"{int((pk<=12).sum())}/{n} ({(pk<=12).mean()*100:.1f}%) | "
+                f"{int((gs['peak'] <= 12).sum())}/{n} | {int((gs['peak'] <= 13).sum())}/{n} | "
                 f"{int((pk>15).sum())}/{n} | {pk.mean():.2f} | {np.median(pk):.2f} | "
                 f"{cvar20(pk):.2f} | {pk.max():.2f} | {g['estimated_J'].mean():.1f} | {e_succ:.1f} | {e_safe_str} |"
             )
@@ -205,9 +221,12 @@ def write_verified_tables(hash_report):
     ]
     p_df = df_d[df_d['regime'] == 'perturb']
     ours_p = p_df[p_df['arm'] == 'm5_ours'].set_index(['rep', 'seed'])
+    assert ours_p.index.is_unique
     paired_pvals = {}
     for base in ['guide', 'm5_ablate', 'm5_pcpo', 'm5_ppo_lag']:
-        b_p = p_df[p_df['arm'] == base].set_index(['rep', 'seed']).loc[ours_p.index]
+        b_p = p_df[p_df['arm'] == base].set_index(['rep', 'seed'])
+        assert b_p.index.is_unique and set(ours_p.index) == set(b_p.index)
+        b_p = b_p.loc[ours_p.index]
         diff = ours_p['peak'].to_numpy() - b_p['peak'].to_numpy()
         w = int(((ours_p['safe'] == 1) & (b_p['safe'] == 0)).sum())
         l = int(((ours_p['safe'] == 0) & (b_p['safe'] == 1)).sum())
@@ -217,90 +236,86 @@ def write_verified_tables(hash_report):
         dc = cvar20(ours_p['peak']) - cvar20(b_p['peak'])
         lines.append(f'| `{base}` | {w}/{l} ({fmt_p(pm)}) | {np.median(diff):+.2f} | {fmt_p(pw)} | {dc:+.2f} |')
 
-    # Compute combined effective energy reductions for m5_ours vs baselines (all 72 episodes kept)
-    e_safe_map = {}
+    # Sections 4–7 use both checked diagnostics and historical tables.
+    lines += [
+        '',
+        '## 4. 首触 vs 持续接触 vs 全程超限分解（`Q1`，高阻扰动 n=36/组）',
+        '',
+        '| 方法 | 首触当帧超限 | 首触起 12 帧内超限 | 全程超限 | 10 N 安全成功 | 12 N 成功且达标 | 13 N 成功且达标 |',
+        '|---|---:|---:|---:|---:|---:|---:|',
+    ]
+    fc_path = SUM_DIR / 'first_contact_analysis.csv'
+    fc_df = pd.read_csv(fc_path)
+    fc_p = fc_df[fc_df['regime'] == 'perturb']
+    keys = ['rep', 'seed', 'arm']
+    merged = p_df.merge(fc_p, on=keys, validate='one_to_one', suffixes=('_eval', '_diag'))
+    assert len(merged) == len(p_df) == len(fc_p)
+    assert (merged['safe_eval'] == merged['safe_diag']).all()
+    assert (merged['exceed'] == merged['full_over']).all()
     for arm in arms:
-        g = df_d[df_d['arm'] == arm]
-        e_safe_map[arm] = float(g['estimated_J'].sum() / int(g['safe'].sum()))
-    def rel_pct(a, b):
-        return (a - b) / b * 100.0
+        g_fc = fc_p[fc_p['arm'] == arm]
+        g_ev = p_df[p_df['arm'] == arm]
+        s12 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 12.0)).sum())
+        s13 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 13.0)).sum())
+        lines.append(
+            f"| {labels[arm]} | {int(g_fc['fc_over'].sum())}/36 | {int(g_fc['win12_over'].sum())}/36 | "
+            f"{int(g_fc['full_over'].sum())}/36 | {int(g_fc['safe'].sum())}/36 | {s12}/36 | {s13}/36 |"
+        )
+    lines += [
+        '',
+        '## 5. 共同状态 Critic 留出 MSE（`Q2`，M5 评测轨迹首触前 12 帧）',
+        '',
+        '| 预测器 | 正常工况 MSE ↓ | 高阻扰动 MSE ↓ | 正常均预测 / 真标签 | 高阻均预测 / 真标签 |',
+        '|---|---:|---:|---:|---:|',
+    ]
+    cr_path = SUM_DIR / 'critic_eval_common_states.csv'
+    cr_df = pd.read_csv(cr_path)
+    c_names = {
+        'pcpo_single': 'PCPO 单头',
+        'ppo_lag_single': 'PPO-Lag 单头',
+        'm5_midpoint': 'M5 双头固定中点',
+        'm5_modal_fusion': 'M5 模态融合',
+    }
+    for pk, pn in c_names.items():
+        gn = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'normal')]
+        gp = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'perturb')]
+        lines.append(
+            f"| {pn} | {gn['mse'].mean():.4f} | {gp['mse'].mean():.4f} | "
+            f"{gn['mean_pred'].mean():.4f} / {gn['mean_label'].mean():.4f} | "
+            f"{gp['mean_pred'].mean():.4f} / {gp['mean_label'].mean():.4f} |"
+        )
+    lines += [
+        '',
+        '## 6. 按种子拆分单位安全达标能耗（`Q15`，保留全部超时回合）',
+        '',
+        '| 种子 | Guide E/safe (J) | PCPO E/safe (J) | PPO-Lag E/safe (J) | Ablate E/safe (J) | M5 Ours E/safe (J) |',
+        '|---|---:|---:|---:|---:|---:|',
+    ]
+    for rep in (0, 1):
+        vals = []
+        for arm in ['guide', 'm5_pcpo', 'm5_ppo_lag', 'm5_ablate', 'm5_ours']:
+            gr = df_d[(df_d['rep'] == rep) & (df_d['arm'] == arm)]
+            vals.append(f"{gr['estimated_J'].sum() / int(gr['safe'].sum()):.1f}")
+        lines.append(f'| seed{rep} | ' + ' | '.join(vals) + ' |')
 
-        lines += [
-            '',
-            '## 4. 首触 vs 持续接触 vs 全程超限分解（`Q1`，高阻扰动 n=36/组）',
-            '',
-            '| 方法 | 首触当帧超限 | 首触起 12 帧内超限 | 全程超限 | 10 N 安全成功 | 12 N 成功且达标 | 13 N 成功且达标 |',
-            '|---|---:|---:|---:|---:|---:|---:|',
-        ]
-        fc_path = SUM_DIR / 'first_contact_analysis.csv'
-        if fc_path.is_file():
-            fc_df = pd.read_csv(fc_path)
-            fc_p = fc_df[fc_df['regime'] == 'perturb']
-            for arm in arms:
-                g_fc = fc_p[fc_p['arm'] == arm]
-                g_ev = p_df[p_df['arm'] == arm]
-                s12 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 12.0)).sum())
-                s13 = int(((g_ev['success'] == 1) & (g_ev['peak'] <= 13.0)).sum())
-                lines.append(
-                    f"| {labels[arm]} | {int(g_fc['fc_over'].sum())}/36 | {int(g_fc['win12_over'].sum())}/36 | "
-                    f"{int(g_fc['full_over'].sum())}/36 | {int(g_fc['safe'].sum())}/36 | {s12}/36 | {s13}/36 |"
-                )
-        lines += [
-            '',
-            '## 5. 共同状态 Critic 留出 MSE（`Q2`，M5 评测轨迹首触前 12 帧）',
-            '',
-            '| 预测器 | 正常工况 MSE ↓ | 高阻扰动 MSE ↓ | 正常均预测 / 真标签 | 高阻均预测 / 真标签 |',
-            '|---|---:|---:|---:|---:|',
-        ]
-        cr_path = SUM_DIR / 'critic_eval_common_states.csv'
-        if cr_path.is_file():
-            cr_df = pd.read_csv(cr_path)
-            c_names = {
-                'pcpo_single': 'PCPO 单头',
-                'ppo_lag_single': 'PPO-Lag 单头',
-                'm5_midpoint': 'M5 双头固定中点',
-                'm5_modal_fusion': 'M5 模态融合',
-            }
-            for pk, pn in c_names.items():
-                gn = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'normal')]
-                gp = cr_df[(cr_df['predictor'] == pk) & (cr_df['regime'] == 'perturb')]
-                lines.append(
-                    f"| {pn} | {gn['mse'].mean():.4f} | {gp['mse'].mean():.4f} | "
-                    f"{gn['mean_pred'].mean():.4f} / {gn['mean_label'].mean():.4f} | "
-                    f"{gp['mean_pred'].mean():.4f} / {gp['mean_label'].mean():.4f} |"
-                )
-        lines += [
-            '',
-            '## 6. 按种子拆分单位安全达标能耗（`Q15`，保留全部超时回合）',
-            '',
-            '| 种子 | Guide E/safe (J) | PCPO E/safe (J) | PPO-Lag E/safe (J) | Ablate E/safe (J) | M5 Ours E/safe (J) |',
-            '|---|---:|---:|---:|---:|---:|',
-        ]
-        for rep in (0, 1):
-            vals = []
-            for arm in ['guide', 'm5_pcpo', 'm5_ppo_lag', 'm5_ablate', 'm5_ours']:
-                gr = df_d[(df_d['rep'] == rep) & (df_d['arm'] == arm)]
-                vals.append(f"{gr['estimated_J'].sum() / int(gr['safe'].sum()):.1f}")
-            lines.append(f'| seed{rep} | ' + ' | '.join(vals) + ' |')
-
-        lines += [
-            '',
-            '> **诚实说明**：在 `formal_m5_drawer` 上，`m5_ours` 最稳健的信号是**高阻首触当帧超限显著下降**（`7/36` vs `PCPO 23/36`、`PPO-Lag 29/36`、`Guide 31/36`）；但首触前 12 帧全部判为 Free（mode=0），因此**不能**归因于卡滞态悲观权重。共同状态 MSE 显示模态融合在正常工况准确（`0.0427`），但在高阻工况明显低估（`0.3965`）。单位安全能耗 `E/safe` 合并为 `263.1 J`（`PPO-Lag 285.0 J`），但**分种子排序反转**（`seed0: 299.9 vs 254.0`；`seed1: 234.7 vs 326.2`）。详见 `issue.md` 与 `docs/AUDIT_RESPONSE.md`。',
-            '',
-            '## 7. 跨批次架构对照：无流形原生高维基线 vs 6 参数流形 Ours（含全部 4 工况）',
-            '',
-            '| 实验来源 | 任务 / 配置 | 方法 | 合并安全数 | 高阻 CVaR-20% (N) | 高阻 Max (N) | 正常 Max (N) | 单位安全能耗 E/safe (J) |',
-            '|---|---|---|---:|---:|---:|---:|---:|',
-        ]
+    lines += [
+        '',
+        '> 高阻首触改善的因果机制仍待验证。两个种子的单位安全成功能耗排序相反。能耗使用未标定的估计值，统计时保留超时回合。',
+        '',
+        '## 7. 跨批次架构对照（两个任务、四种工况）',
+        '',
+        '| 实验来源 | 任务 / 配置 | 方法 | 合并安全数 | 高阻 CVaR-20% (N) | 高阻 Max (N) | 正常 Max (N) | 单位安全能耗 E/safe (J) |',
+        '|---|---|---|---:|---:|---:|---:|---:|',
+    ]
     df_fp = pd.read_csv(RESULTS / 'formal_press/eval_episodes.csv')
     df_dp = pd.read_csv(RESULTS / 'drawer_pilot/eval_episodes.csv')
     df_p4 = pd.read_csv(RESULTS / 'manifold4_press_pilot/eval_episodes.csv')
     main_rows = [
-        ('`formal_press`', '按按钮 · 2种子 10轮 (n=96)', df_fp, 'pcpo', 'PCPO (无流形 · 7,104参数)'),
-        ('`formal_press`', '按按钮 · 2种子 10轮 (n=96)', df_fp, 'ppo_lag', 'PPO-Lag (无流形 · 7,104参数)'),
+        ('`formal_press`', '按按钮 · 2种子 10轮 (n=96)', df_fp, 'pcpo', 'PCPO (无流形 · 7,112参数)'),
+        ('`formal_press`', '按按钮 · 2种子 10轮 (n=96)', df_fp, 'ppo_lag', 'PPO-Lag (无流形 · 7,112参数)'),
         ('`manifold4_press_pilot`', '按按钮 · 单种子 8轮 (n=24)', df_p4, 'm4_ours', '**Ours (6参数流形 · v4)**'),
-        ('`drawer_pilot`', '关抽屉 · 单种子 4轮 (n=24)', df_dp, 'pcpo', 'PCPO (无流形 · 7,104参数)'),
-        ('`drawer_pilot`', '关抽屉 · 单种子 4轮 (n=24)', df_dp, 'ppo_lag', 'PPO-Lag (无流形 · 7,104参数)'),
+        ('`drawer_pilot`', '关抽屉 · 单种子 4轮 (n=24)', df_dp, 'pcpo', 'PCPO (无流形 · 7,112参数)'),
+        ('`drawer_pilot`', '关抽屉 · 单种子 4轮 (n=24)', df_dp, 'ppo_lag', 'PPO-Lag (无流形 · 7,112参数)'),
         ('`formal_m5_drawer`', '关抽屉 · 2种子 10轮 (n=72)', df_d, 'm5_ours', '**Ours (6参数流形 · v5)**'),
     ]
     for st_name, cfg_desc, dframe, arm, disp in main_rows:
@@ -315,7 +330,7 @@ def write_verified_tables(hash_report):
         )
     lines += [
         '',
-        '> 注：上表清晰标注各自实验批次、种子数与训练轮次，属于**跨批次架构对照**（证明原生高维无流形基线易出现 20–38 N 极端尖峰）；同一批关抽屉种子上的无流形 vs 有流形直接重训对照可作为下一阶段扩展实验。',
+        '> 上表各批次的布局、种子数与训练轮次不同，只能描述历史结果，不能据此单独归因于流形结构。',
         '',
     ]
     (SUM_DIR / 'VERIFIED_TABLES.md').write_text('\n'.join(lines), encoding='utf-8')
@@ -332,8 +347,8 @@ def make_fig1_cdf():
         ('m5_ours',    'Ours (模态双头+6参数流形)', '#16A34A', '-',  2.8, 5),
         ('m5_ppo_lag', 'PPO-Lag (单头+6参数流形)',  '#E67E22', '--', 2.0, 4),
         ('m5_pcpo',    'PCPO (单头+6参数流形)',     '#2563EB', '-.', 2.0, 3),
-        ('m5_ablate',  'Ablate (去模态双头)',       '#9333EA', ':',  2.1, 2),
-        ('guide',      'Guide (冻结 DP 基线)',      '#64748B', '-',  1.8, 1),
+        ('m5_ablate',  'Ablate (双头固定中点)',       '#9333EA', ':',  2.1, 2),
+        ('guide',      'Guide (DP + 公共先验)',      '#64748B', '-',  1.8, 1),
     ]
 
     for ax, (reg, title, xmax, legend_loc) in zip(
@@ -357,10 +372,15 @@ def make_fig1_cdf():
         ax.axvline(12.0, color='#0F766E', linestyle='--', linewidth=1.3, alpha=0.85, zorder=2)
         if reg == 'perturb':
             ax.text(9.85, 97, '10 N\n严阈值', ha='right', va='top', fontsize=8.3, color='#B91C1C', fontweight='bold')
-            ax.text(12.18, 97, '12 N\n硬件线', ha='left', va='top', fontsize=8.3, color='#0F766E', fontweight='bold')
+            ax.text(12.18, 97, '12 N\n参考线', ha='left', va='top', fontsize=8.3, color='#0F766E', fontweight='bold')
+            note = ['峰值 ≤12 N（含未完成）']
+            for arm, label in [('m5_ours', 'Ours'), ('m5_ppo_lag', 'PPO-Lag'), ('m5_pcpo', 'PCPO'),
+                               ('guide', 'Guide'), ('m5_ablate', 'Ablate')]:
+                mask = sub.loc[sub['arm'] == arm, 'peak'] <= 12
+                note.append(f'{label} {mask.mean():.1%} ({mask.sum()}/{len(mask)})')
             ax.annotate(
-                '12 N 通过率:\nOurs 69.4% (25/36)\nPPO-Lag 44.4% (16/36)\nPCPO 36.1% (13/36)\nGuide/Ablate 8.3% (3/36)',
-                xy=(12.0, 69.4), xytext=(14.4, 52),
+                '\n'.join(note),
+                xy=(12.0, 100 * (sub.loc[sub['arm'] == 'm5_ours', 'peak'] <= 12).mean()), xytext=(14.4, 46),
                 fontsize=8.2, color='#064E3B', fontweight='bold',
                 bbox=dict(boxstyle='round,pad=0.38', facecolor='#ECFDF5', edgecolor='#6EE7B7', lw=1.0),
                 arrowprops=dict(arrowstyle='->', color='#059669', lw=1.3, connectionstyle='arc3,rad=0.12'),
@@ -369,7 +389,7 @@ def make_fig1_cdf():
             ax.set_xlim(6.0, xmax)
         else:
             ax.text(9.82, 34, '10 N\n严阈值', ha='right', va='bottom', fontsize=8.3, color='#B91C1C', fontweight='bold')
-            ax.text(12.22, 34, '12 N\n硬件线', ha='left', va='bottom', fontsize=8.3, color='#0F766E', fontweight='bold')
+            ax.text(12.22, 34, '12 N\n参考线', ha='left', va='bottom', fontsize=8.3, color='#0F766E', fontweight='bold')
             ax.annotate(
                 'Ours 0/36 超限\n最大峰值 8.95 N\n(vs Guide 28.82 N)',
                 xy=(8.95, 100.0), xytext=(14.2, 58),
@@ -393,7 +413,7 @@ def make_fig1_cdf():
     )
     fig.text(
         0.5, 0.875,
-        '曲线越靠左表示力控制越安全 | 全部为已核验实测数据（2 种子 × 18 回合/工况 = 36 回合/工况，零外置安全盾）',
+        '仅统计峰值力，包含未完成回合  |  2 个种子 × 18 回合，每种工况每组 36 回合',
         ha='center', va='center', fontsize=9.8, color='#475569',
     )
     fig.savefig(FIG_DIR / 'fig1_cdf_peak_force.png', dpi=300, facecolor='white')
@@ -412,7 +432,7 @@ def make_fig2_main_and_ablation(paired_pvals):
     # Panel A: High-dim 7104-param (drawer_pilot) vs 6-param unilateral manifold (formal_m5_drawer)
     ax = axes[0, 0]
     style_axes(ax)
-    cats = ['旧 7,104 参数\n(drawer_pilot, n=12)', '6 参数单边流形\n(formal_m5_drawer, n=36)']
+    cats = ['旧 7,112 参数\n(drawer_pilot, n=12)', '6 参数单边流形\n(formal_m5_drawer, n=36)']
     x = np.arange(len(cats))
     w = 0.25
     old_p = df_dp[df_dp['regime'] == 'perturb']
@@ -429,7 +449,7 @@ def make_fig2_main_and_ablation(paired_pvals):
         old_p[old_p['arm'] == 'pcpo']['peak'].mean(),
         new_p[new_p['arm'] == 'm5_pcpo']['peak'].mean(),
     ]
-    b1 = ax.bar(x - w, vals_guide, w, label='Guide (冻结 DP)', color='#94A3B8', edgecolor='white', zorder=3)
+    b1 = ax.bar(x - w, vals_guide, w, label='Guide (DP + 公共先验)', color='#94A3B8', edgecolor='white', zorder=3)
     b2 = ax.bar(x,     vals_pcpo,  w, label='PCPO',            color='#3B82F6', edgecolor='white', zorder=3)
     b3 = ax.bar(x + w, vals_ours,  w, label='Ours',            color='#16A34A', edgecolor='white', zorder=3)
     for bars in (b1, b2, b3):
@@ -443,14 +463,14 @@ def make_fig2_main_and_ablation(paired_pvals):
     ax.set_xticklabels(cats, fontsize=9.8, fontweight='bold')
     ax.set_ylabel('高阻扰动平均峰值力 (N)', fontsize=10.0)
     ax.set_ylim(0, 17.8)
-    ax.set_title('A. 架构跃迁：高维噪声瓶颈 vs 6 参数流形', fontsize=11.4, fontweight='bold', pad=10)
+    ax.set_title('A. 高阻关抽屉的跨批次对照（训练预算不同）', fontsize=11.4, fontweight='bold', pad=10)
     ax.legend(loc='upper left', fontsize=8.3, ncol=3, frameon=True, facecolor='white', edgecolor='#CBD5E1')
 
     # Panel B: formal_m5_drawer perturb mean peak + paired p-values
     ax = axes[0, 1]
     style_axes(ax)
     arm_order = ['guide', 'm5_ablate', 'm5_pcpo', 'm5_ppo_lag', 'm5_ours']
-    arm_labels = ['Guide', 'Ablate\n(去模态)', 'PCPO\n(单头)', 'PPO-Lag\n(单头)', 'Ours\n(模态双头)']
+    arm_labels = ['Guide', 'Ablate\n(固定中点)', 'PCPO\n(单头)', 'PPO-Lag\n(单头)', 'Ours\n(模态双头)']
     arm_cols = ['#64748B', '#9333EA', '#2563EB', '#E67E22', '#16A34A']
     means = [new_p[new_p['arm'] == a]['peak'].mean() for a in arm_order]
     sems = [new_p[new_p['arm'] == a]['peak'].std(ddof=1) / math.sqrt(len(new_p[new_p['arm'] == a])) for a in arm_order]
@@ -464,6 +484,7 @@ def make_fig2_main_and_ablation(paired_pvals):
         (0, 19.0, fmt_p(paired_pvals['guide'][1])),
         (1, 17.4, fmt_p(paired_pvals['m5_ablate'][1])),
         (2, 15.8, fmt_p(paired_pvals['m5_pcpo'][1])),
+        (3, 14.3, fmt_p(paired_pvals['m5_ppo_lag'][1])),
     ]
     for idx, yline, txt in annot_specs:
         ax.plot([idx, idx, 4, 4], [yline - 0.25, yline, yline, yline - 0.25], color='#334155', lw=0.9)
@@ -472,7 +493,7 @@ def make_fig2_main_and_ablation(paired_pvals):
     ax.set_xticklabels(arm_labels, fontsize=9.2, fontweight='bold')
     ax.set_ylabel('平均峰值力 ± SEM (N)', fontsize=10.0)
     ax.set_ylim(0, 21.0)
-    ax.set_title('B. 关抽屉同流形消融（高阻 n=36，配对 Wilcoxon）', fontsize=11.4, fontweight='bold', pad=10)
+    ax.set_title('B. 关抽屉高阻历史对照（n=36，配对 Wilcoxon）', fontsize=11.4, fontweight='bold', pad=10)
 
     # Panel C: Unified safe-success definitions (BOTH 10 N & 12 N require success==1 AND peak<=T; Q6)
     ax = axes[1, 0]
@@ -501,7 +522,7 @@ def make_fig2_main_and_ablation(paired_pvals):
     style_axes(ax)
     p4 = df_p4[df_p4['regime'] == 'perturb']
     p_arms = ['guide', 'm4_ablate', 'm4_pcpo', 'm4_ppo_lag', 'm4_ours']
-    p_labels = ['Guide', 'Ablate\n(去模态)', 'PCPO\n(单头)', 'PPO-Lag\n(单头)', 'Ours\n(模态双头)']
+    p_labels = ['Guide', 'Ablate\n(固定中点)', 'PCPO\n(单头)', 'PPO-Lag\n(单头)', 'Ours\n(模态双头)']
     xd = np.arange(len(p_arms))
     wd = 0.36
     cvar_vals = [cvar20(p4[p4['arm'] == a]['peak']) for a in p_arms]
@@ -523,12 +544,12 @@ def make_fig2_main_and_ablation(paired_pvals):
 
     fig.text(
         0.5, 0.945,
-        'SafeManifold-RL 主对照与模块消融实测汇总（零外置安全盾）',
+        'SafeManifold-RL 历史仿真结果（M5 关抽屉与 M4 按按钮）',
         ha='center', va='center', fontsize=15.5, fontweight='bold', color='#0F172A',
     )
     fig.text(
         0.5, 0.896,
-        'A–C 数据源：formal_m5_drawer / drawer_pilot（已核验）  |  D 数据源：manifold4_press_pilot（已核验先导实验，双种子正式版待补齐）',
+        'A–C 使用 formal_m5_drawer 和 drawer_pilot，D 使用 manifold4_press_pilot。图中不含新版 P1 结果。',
         ha='center', va='center', fontsize=9.7, color='#475569',
     )
     fig.savefig(FIG_DIR / 'fig2_main_and_ablation.png', dpi=300, facecolor='white')
@@ -655,8 +676,8 @@ def make_fig5_vanilla_and_energy():
         df_d[(df_d['regime'] == 'normal') & (df_d['arm'] == 'm5_ours')]['peak'].max(),
         df_d[(df_d['regime'] == 'perturb') & (df_d['arm'] == 'm5_ours')]['peak'].max(),
     ]
-    b1 = ax.bar(x - w, pcpo_max, w, label='PCPO (无流形 · 7,104 参数)',    color='#3B82F6', edgecolor='white', zorder=3)
-    b2 = ax.bar(x,     lag_max,  w, label='PPO-Lag (无流形 · 7,104 参数)', color='#E67E22', edgecolor='white', zorder=3)
+    b1 = ax.bar(x - w, pcpo_max, w, label='PCPO (无流形 · 7,112 参数)',    color='#3B82F6', edgecolor='white', zorder=3)
+    b2 = ax.bar(x,     lag_max,  w, label='PPO-Lag (无流形 · 7,112 参数)', color='#E67E22', edgecolor='white', zorder=3)
     b3 = ax.bar(x + w, ours_max, w, label='Ours (6 参数单边残差)',          color='#16A34A', edgecolor='white', zorder=3)
     for bars in (b1, b2, b3):
         for b in bars:
@@ -716,10 +737,12 @@ def make_fig5_vanilla_and_energy():
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError('Run with assertions enabled')
     font_name = pick_zh_font()
     print(f'[1/4] Using Chinese font: {font_name}')
     hash_report = verify_archived_hashes()
-    print(f'[2/4] Verified SHA-256 hashes for {len(hash_report)} archived studies (all PASS):')
+    print(f'[2/4] Verified SHA-256 hashes for {len(hash_report)} archived studies and two diagnostic CSVs:')
     for st, n, ck, tot in hash_report:
         print(f'      - {st:24s}: n={n}, {ck}/{tot} files matched')
     paired_pvals = write_verified_tables(hash_report)

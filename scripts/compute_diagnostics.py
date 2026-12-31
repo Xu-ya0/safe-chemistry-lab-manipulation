@@ -1,18 +1,22 @@
 """Compute auditable Q1 (first-contact vs sustained) and Q2 (common-state held-out critic MSE) CSVs."""
-import csv
+import os
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 
-from p4.risk import LOOK, forecast
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from p4.risk import LOOK
 from p8 import risk
 from p8.protocol import LIMIT
 from p8.vector.model import estimates
 from p10.rl_pilot.manifold import ManifoldV5Policy
 
-ROOT = Path(__file__).resolve().parents[1]
-ORIG = ROOT.parent / 'Our-V1-Universal/p10/rl_pilot/results/formal_m5_drawer/close_drawer'
+DEFAULT_ARCHIVE = ROOT.parent / 'Our-V1-Universal/p10/rl_pilot/results/formal_m5_drawer/close_drawer'
+ORIG = Path(os.getenv('M5_ARCHIVE_DIR', DEFAULT_ARCHIVE))
 EVAL_CSV = ROOT / 'p10/rl_pilot/results/formal_m5_drawer/eval_episodes.csv'
 OUT_DIR = ROOT / 'results_summary'
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -23,7 +27,7 @@ def compute_first_contact():
     rows = []
     for _, r in df.iterrows():
         ep_path = ORIG / f"seed{int(r['rep'])}" / r['arm'] / f"ep{int(r['episode']):04d}.npz"
-        with np.load(ep_path, allow_pickle=True) as z:
+        with np.load(ep_path, allow_pickle=False) as z:
             forces = z['forces']
             tr = z['trace']
             cols = list(z['columns'])
@@ -105,7 +109,7 @@ def compute_critic_common_states():
     for _, r in m5_eval.iterrows():
         rep = int(r['rep'])
         ep_path = ORIG / f'seed{rep}' / 'm5_ours' / f"ep{int(r['episode']):04d}.npz"
-        with np.load(ep_path, allow_pickle=True) as z:
+        with np.load(ep_path, allow_pickle=False) as z:
             forces = z['forces']
             tr = z['trace']
             cols = list(z['columns'])
@@ -174,5 +178,12 @@ def compute_critic_common_states():
 if __name__ == '__main__':
     if not ORIG.is_dir():
         raise SystemExit(f'Original trajectory archive not found at {ORIG}')
+    from scripts.reproduce_all import sha256, verify_study_dir, verify_diagnostics
+    verify_study_dir(EVAL_CSV.parent)
+    for row in pd.read_csv(EVAL_CSV).itertuples():
+        path = ORIG / f'seed{row.rep}' / row.arm / f'ep{row.episode:04d}.npz'
+        if sha256(path) != row.sha:
+            raise ValueError(f'Trajectory digest mismatch: {path}')
     compute_first_contact()
     compute_critic_common_states()
+    verify_diagnostics()

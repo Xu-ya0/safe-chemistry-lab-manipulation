@@ -1,18 +1,19 @@
-"""16-parameter Physical-Manifold Residual RL actor (fair zero-shield comparison)."""
+"""Physical-manifold residual controllers, including the six-parameter M5 and P1 actors."""
 import copy
+import json
 import math
 import torch
 from torch import nn
 from p3 import learn
 from p3.actuation import command
-from p3.basis import observed
+from p3.basis import AUX, STATE_DIM, observed
 from p8 import risk
 from p8.protocol import BATCH, LIMIT
 from p8.servo.kinematics import axes
 from p8.vector.model import estimates
 from p9.advance.memory import History
 from p9.features import lift
-from p10.rl_pilot.policy import PilotPolicy
+from p10.rl_pilot.policy import PilotPolicy, checked_exploration
 from residual import vector
 from suite.algorithms import project
 
@@ -80,7 +81,7 @@ class RawDPPolicy:
         self.n_updates = 0
 
     def audit(self, ep):
-        return {}
+        return PilotPolicy.audit(self, ep)
 
     def step(self, base, *, q, vel, tau, xyz, progress, forces, palm, jac, lower, upper, layout=None, explore=False):
         import numpy as np
@@ -88,14 +89,14 @@ class RawDPPolicy:
         f = vector(forces, 6).reshape(2, 3)
         load = float(f.norm(dim=1).sum())
         transition = dict(
-            state=torch.zeros(194),
-            a=dp.clone(),
-            mu=dp.clone(),
+            state=torch.zeros(STATE_DIM),
+            a=torch.zeros_like(dp),
+            mu=torch.zeros_like(dp),
             mode=0,
             limited=False,
             load=load,
             P=torch.zeros(16),
-            aux=torch.zeros(12),
+            aux=torch.zeros(len(AUX)),
             pred=torch.zeros(6),
             J=vector(jac, 21).reshape(3, 7),
             dp=dp.clone(),
@@ -132,7 +133,8 @@ class ManifoldPolicy(PilotPolicy):
         super().begin(seed)
         self.motion = History(self.scene)
         denom = max(1, self.spec.train // BATCH - 1)
-        self.std = self.std_start - (self.std_start - self.std_end) * min(1.0, self.n_updates / denom)
+        if self.next_std is None:
+            self.std = self.std_start - (self.std_start - self.std_end) * min(1.0, self.n_updates / denom)
 
     def state(self):
         s = super().state()
@@ -721,7 +723,7 @@ class ManifoldV4Policy(ManifoldV3Policy):
 
 
 class ManifoldV5Policy(ManifoldV4Policy):
-    """6-parameter unilateral residual manifold actor with full-policy KL/cost/event verification & atomic rollback."""
+    """Joint actor/critic and exploration checks on the latent Gaussian."""
 
     def __init__(self, scene, arm_name, ntrain=120, delta=0.04, std_start=0.50, std_end=0.12):
         specs = {**MANIFOLD_V5_SPECS, **P1_SPECS}
@@ -748,6 +750,14 @@ class ManifoldV5Policy(ManifoldV4Policy):
         self.manifold_actor = nn.Linear(3, 2, bias=False)
         nn.init.zeros_(self.manifold_actor.weight)
         self.manifold_opt = torch.optim.Adam(self.manifold_actor.parameters(), lr=self.ppo_lr)
+
+    def audit(self, ep):
+        record = super().audit(ep)
+        # The normal coordinate is rectified before execution. Never infer its
+        # signed sample from the executed action in future replays.
+        for key in ('phi', 'c_mu', 'c_a'):
+            record[key] = torch.stack([x[key] for x, _, _ in ep]).detach().numpy()
+        return record
 
     @torch.no_grad()
     def _phi(self, state, J, prob, mode, load, aux):
@@ -791,19 +801,33 @@ class ManifoldV5Policy(ManifoldV4Policy):
         """Pure 0/1 first-exceedance probability advantage (Q3): E_ep - batch_rate per step (gamma=1.0)."""
         chunks = []
         for ep in episodes:
-            hit = float(any(float(e) > 0.0 for _, _, e in ep))
             # Indicator that an exceedance happens at or after step t inside this episode
             seen = 0.0
             vals = [0.0] * len(ep)
             for idx in range(len(ep) - 1, -1, -1):
                 if float(ep[idx][2]) > 0.0:
                     seen = 1.0
-                vals[idx] = seen - (rate if hit >= 0.0 else 0.0)
+                vals[idx] = seen - rate
             chunks.append(torch.tensor(vals, dtype=torch.float32))
         return torch.cat(chunks)
 
+    def _modal_state(self):
+        # The controller is not an nn.Module. Its two tensors are absent
+        # from cost.state_dict(), yet sigma changes the actor's features.
+        if not self.dual_critic:
+            return {}
+        return {k: getattr(self.cost.controller, k).detach().clone() for k in ('sigma', 'lam')}
+
+    @torch.no_grad()
+    def _load_modal(self, state):
+        for key, value in state.items():
+            getattr(self.cost.controller, key).copy_(value)
+
     def _snapshot_full(self):
         return dict(
+            n_updates=self.n_updates,
+            modal=self._modal_state(),
+            next_std=self.next_std,
             actor_w=self.manifold_actor.weight.detach().clone(),
             actor_opt=copy.deepcopy(self.manifold_opt.state_dict()),
             cost=copy.deepcopy(self.cost.state_dict()),
@@ -817,6 +841,9 @@ class ManifoldV5Policy(ManifoldV4Policy):
         )
 
     def _restore_full(self, snap):
+        self.n_updates = snap['n_updates']
+        self.next_std = snap['next_std']
+        self._load_modal(snap['modal'])
         with torch.no_grad():
             self.manifold_actor.weight.copy_(snap['actor_w'])
         self.manifold_opt.load_state_dict(copy.deepcopy(snap['actor_opt']))
@@ -829,7 +856,12 @@ class ManifoldV5Policy(ManifoldV4Policy):
         self.last_success = snap['last_success']
         self.std = float(snap['std'])
 
-    def _interp_cost_state(self, cost0, cost_cand, alpha):
+    @staticmethod
+    def _interp_cost_state(cost0, cost_cand, alpha):
+        if alpha == 0.0:
+            return cost0
+        if alpha == 1.0:
+            return cost_cand
         out = {}
         for k in cost0:
             v0, vc = cost0[k], cost_cand[k]
@@ -864,8 +896,8 @@ class ManifoldV5Policy(ManifoldV4Policy):
         safe_event = (lambda v: v <= 0.0) if gap > 0.0 else (lambda v: v + gap <= 0.0)
 
         with torch.no_grad():
-            critic_only = self._full_policy_metrics(w0, phi_cand, c_a, c_old, ar, ac_true, ac_event, n_ep, std_eval)
-            critic_kl = critic_only['kl'] if critic_only is not None else float('inf')
+            critic_shift = (phi_cand @ w0.T - c_old).double()
+            critic_kl = float(critic_shift.square().sum(1).mean() / (2.0 * std_eval ** 2))
 
         # Real cosine between shaped cost gradient and pure 0/1 exceedance event gradient (Q5)
         b_true = U_d.T @ (D * ac_true.double()[:, None]) / n_ep
@@ -925,7 +957,8 @@ class ManifoldV5Policy(ManifoldV4Policy):
         penalty = max(0.0, float(dual_new))
         adv_comb = (ar.double() - penalty * ac_true.double())
         adv_norm = (adv_comb - adv_comb.mean()) / adv_comb.std(unbiased=False).clamp_min(1e-6)
-        self.manifold_actor.weight.data.copy_(w0)
+        with torch.no_grad():
+            self.manifold_actor.weight.copy_(w0)
         self.manifold_opt.load_state_dict(copy.deepcopy(opt0))
         with torch.enable_grad():
             for _ in range(12):
@@ -958,6 +991,16 @@ class ManifoldV5Policy(ManifoldV4Policy):
 
     def update(self, episodes):
         snap = self._snapshot_full()
+        try:
+            result = self._update_batch(episodes, snap)
+            # Keep strict logging errors inside the rollback boundary.
+            json.dumps(result, allow_nan=False)
+            return result
+        except Exception:
+            self._restore_full(snap)
+            raise
+
+    def _update_batch(self, episodes, snap):
         B, rate, success, lens = self.prepare(episodes)
         tr = [x for ep in episodes for x, r, e in ep]
         PHI = torch.stack([x['phi'] for x in tr])
@@ -996,6 +1039,7 @@ class ManifoldV5Policy(ManifoldV4Policy):
         # Step 1: produce candidate critic + modal weights update (NOT committed yet)
         rng = torch.Generator().manual_seed(self.update_seed + 313)
         loss_cand = risk.update_critics(self, B, lens, rng)
+        modal_cand = self._modal_state()
         cost_cand = copy.deepcopy(self.cost.state_dict())
         val_cand = copy.deepcopy(self.value.state_dict())
         opt_cand = copy.deepcopy(self.opt.state_dict())
@@ -1008,6 +1052,7 @@ class ManifoldV5Policy(ManifoldV4Policy):
         for alpha_c in (1.0, 0.5, 0.25, 0.0):
             with torch.no_grad():
                 self.cost.load_state_dict(self._interp_cost_state(snap['cost'], cost_cand, alpha_c))
+                self._load_modal(self._interp_cost_state(snap['modal'], modal_cand, alpha_c))
                 phi_cand = self._recompute_phi_batch(PHI, VF, M)
             cand = self._search_actor_full(
                 PHI, phi_cand, C_A, C_OLD, ar, ac_true, ac_event,
@@ -1041,7 +1086,6 @@ class ManifoldV5Policy(ManifoldV4Policy):
             # Complete atomic rollback of actor, critic, modal weights, optimizer, replay, and dual (Q4)
             self._restore_full(snap)
             accepted = False
-            full_kl = 0.0
             actor_kl = 0.0
             critic_kl = float(last_diag['critic_kl']) if last_diag is not None else 0.0
             dc_full = 0.0
@@ -1053,7 +1097,6 @@ class ManifoldV5Policy(ManifoldV4Policy):
             proj_active = bool(last_diag['proj_active']) if last_diag is not None else False
         else:
             accepted = True
-            full_kl = float(chosen['kl'])
             actor_kl = float(chosen['actor_kl'])
             critic_kl = float(chosen['critic_kl'])
             dc_full = float(chosen['dc'])
@@ -1064,16 +1107,36 @@ class ManifoldV5Policy(ManifoldV4Policy):
             b_cos = float(chosen['b_cos'])
             proj_active = bool(chosen['proj_active'])
 
-        assert full_kl <= self.delta + 1e-6, (full_kl, self.delta)
+        # A rejected batch still consumes one batch of the fixed data budget.
+        # Check the committed model, including restored modal parameters.
         self.n_updates += 1
-        std_after = self._next_std(self.n_updates)
-        # Also report KL including exploration std change (Q4)
+        std_target = self._next_std(self.n_updates)
         with torch.no_grad():
             phi_final = self._recompute_phi_batch(PHI, VF, M)
-            shift_final = (self.manifold_actor(phi_final) - C_OLD).double()
-            s0, s1 = float(snap['std']), float(std_after)
-            var_ratio = (s0 / s1) ** 2
-            kl_with_std = float(0.5 * (2.0 * (var_ratio - 1.0 - math.log(var_ratio)) + (shift_final.square().sum(1).mean() / (s1 ** 2))))
+            mu_final = self.manifold_actor(phi_final)
+            shift_final = (mu_final - C_OLD).double()
+            s0 = float(snap['std'])
+            full_kl = float(shift_final.square().sum(1).mean() / (2.0 * s0 ** 2))
+            expected = chosen['kl'] if accepted else 0.0
+            if not (full_kl <= self.delta + 1e-6 and math.isclose(full_kl, expected, abs_tol=1e-8)):
+                raise ArithmeticError(f'Committed KL {full_kl} differs from expected {expected} or exceeds cap')
+            def deltas(ratio):
+                return tuple(float(((ratio - 1.) * adv.double()).sum() / n_ep)
+                             for adv in (ac_true, ac_event))
+
+            def admissible(ratio):
+                dc, event = deltas(ratio)
+                if gap > 0.:
+                    return dc < 0. and event <= 0.
+                return max(dc, event) + gap <= 0.
+
+            cap = self.delta * (0.5 if used_fallback else 1.0)
+            std_after, scheduled_kl, kl_with_std, ratio = checked_exploration(
+                C_A, C_OLD, mu_final, s0, std_target, cap, accepted, admissible)
+            self.next_std = std_after
+            if ratio is not None:
+                dc_full, dc_event = deltas(ratio)
+                gain = float(((ratio - 1.) * ar.double()).mean())
 
         out = dict(
             kl=actor_kl,
@@ -1082,6 +1145,8 @@ class ManifoldV5Policy(ManifoldV4Policy):
             full_policy_kl=full_kl,
             total_kl=full_kl,
             full_policy_kl_with_std=kl_with_std,
+            scheduled_kl=scheduled_kl,
+            std_target=std_target,
             std_before=float(snap['std']),
             std_after=std_after,
             critic_alpha=chosen_alpha,
@@ -1101,7 +1166,7 @@ class ManifoldV5Policy(ManifoldV4Policy):
             used_fallback=used_fallback,
             projection_active=proj_active,
             b_cos=b_cos,
-            loss=loss_cand if accepted and chosen_alpha > 0.0 else float('nan'),
+            loss=loss_cand if accepted and chosen_alpha > 0.0 else None,
             observed_event_rate=rate,
             success_contact=success,
             mean_risk_weight=1.0,

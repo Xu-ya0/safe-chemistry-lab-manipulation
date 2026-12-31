@@ -9,6 +9,10 @@ import torch
 
 from p10.dev.check import csvtext, publish
 from p10.live.setup import digest, fixed, read, U
+from p10.rl_pilot.setup import build, directory
+from p3.incident import check_episode
+from p8.check_episode import audit as audit_ep
+from p8.protocol import BATCH, DELTA
 
 
 def _check_codes(m):
@@ -17,10 +21,6 @@ def _check_codes(m):
         if not p.is_file():
             p = U.parent / rel
         assert p.is_file() and digest(p) == h, (rel, p)
-from p10.rl_pilot.setup import build, directory
-from p3.incident import check_episode
-from p8.check_episode import audit as audit_ep
-from p8.protocol import BATCH, DELTA
 
 
 def cvar20(values):
@@ -89,10 +89,11 @@ def verify_study(name, check=False):
             expected_phase = 'train' if j < ntrain else 'eval'
             assert r['phase'] == expected_phase
             f = out / f'ep{j:04d}.npz'
-            v = audit_ep(f, r, t, 'guide', True)
-            aj = check_episode(out, r, 'guide')
+            audit_arm = 'dp' if arm == 'raw_dp' else arm
+            v = audit_ep(f, r, t, audit_arm, True)
+            aj = check_episode(out, r, audit_arm)
             assert not aj['step_over_state_inside']
-            valid = bool(r['pair_ok'] and not aj['state_violation_frames'] and not aj['target_step_over'])
+            valid = bool(r['pair_ok'] and aj['ctrl_oob'] < 1.e-6 and not aj['state_violation_frames'] and not aj['target_step_over'])
             eligible = bool(r['safe'] and r['tip_target'] and not r['palm_over'] and valid)
 
             if expected_phase == 'eval':
@@ -129,6 +130,30 @@ def verify_study(name, check=False):
         for u_idx, u in enumerate(updates, 1):
             kl_val = float(u.get('full_policy_kl', u.get('total_kl', u.get('kl', 0.))))
             assert kl_val <= kl_cap + 1e-6, (arm, u_idx, kl_val, kl_cap)
+            if name in ('p1_drawer_ablation', 'repro_fast_drawer'):
+                assert 0. < u['std_after'] <= u['std_before']
+                assert 0. <= u['full_policy_kl_with_std'] <= kl_cap + 1e-6
+                dim = 8 if arm.startswith('vanilla_') else 2
+                ratio = (u['std_before'] / u['std_after']) ** 2
+                expected = kl_val * ratio + dim * .5 * (ratio - 1. - math.log(ratio))
+                assert math.isclose(expected, u['full_policy_kl_with_std'], abs_tol=1e-7)
+                if not u['accepted']:
+                    assert u['std_after'] == u['std_before']
+                if u_idx > 1:
+                    assert u['std_before'] == updates[u_idx - 2]['std_after']
+                if u_idx == len(updates):
+                    assert u['std_after'] == ck['policy']['next_std']
+            if 'final_dc_event' in u:
+                assert u['accepted'] == (not u['final_skipped'])
+                assert (u['loss'] is None) == (not u['accepted'] or u['critic_alpha'] == 0.)
+                if not u['accepted']:
+                    assert kl_val <= 1.e-8 and u['critic_alpha'] == 0.
+                elif u['cost_gap'] > 0.:
+                    assert u['final_dc'] < 0. and u['final_dc_event'] <= 0.
+                else:
+                    assert max(u['final_dc'], u['final_dc_event']) + u['cost_gap'] <= 0.
+            if arm == 'vanilla_ppo_lag':
+                assert u['full_passes'] > 0 and u['penalty'] == u['dual']
             all_updates.append(dict(
                 task=t, rep=rep, arm=arm, update=u_idx,
                 event_rate=round(float(u.get('observed_event_rate', 0.)), 4),
@@ -138,6 +163,9 @@ def verify_study(name, check=False):
                 actor_kl=round(float(u['actor_kl']), 6) if 'actor_kl' in u else '',
                 critic_shift_kl=round(float(u['critic_shift_kl']), 6) if 'critic_shift_kl' in u else '',
                 full_policy_kl_with_std=round(float(u['full_policy_kl_with_std']), 6) if 'full_policy_kl_with_std' in u else '',
+                scheduled_kl=round(u['scheduled_kl'], 6) if 'scheduled_kl' in u else '',
+                std_before=u.get('std_before', ''), std_target=u.get('std_target', ''), std_after=u.get('std_after', ''),
+                final_dc=round(float(u['final_dc']), 6) if 'final_dc' in u else '',
                 critic_alpha=round(float(u['critic_alpha']), 2) if 'critic_alpha' in u else '',
                 final_dc_event=round(float(u['final_dc_event']), 6) if 'final_dc_event' in u else '',
                 projection_active=bool(u['projection_active']) if 'projection_active' in u else '',
@@ -148,7 +176,7 @@ def verify_study(name, check=False):
                 used_fallback=bool(u.get('used_fallback', False)) if 'used_fallback' in u else '',
                 b_cos=round(float(u['b_cos']), 4) if 'b_cos' in u else '',
                 theta_norm=round(float(u['theta_norm']), 4) if 'theta_norm' in u else '',
-                loss=round(float(u.get('loss', 0.)), 4),
+                loss=round(float(u['loss']), 4) if u.get('loss') is not None else '',
                 peak_train_N=round(float(u.get('peak_training_force', 0.)), 2),
                 sigma=str([round(x, 3) for x in u['sigma']]) if 'sigma' in u else '',
                 mean_width=round(float(u['mean_width']), 4) if 'mean_width' in u else '',
@@ -191,7 +219,8 @@ def verify_study(name, check=False):
         '',
         f'- Scope: `{m["scope"]}` | Task: `{m["design"]["task"]}` | Seeds: `{len(reps)}` (`{reps}`) | Train: `{ntrain_all}` eps/seed ({n_updates} updates × {BATCH} eps) | Eval: `{n_eval_seed}` eps/seed (`{n_all_tot}` total/arm)',
         f'- Perturb: `{m["design"]["perturb"]}` (visual unchanged)',
-        '- Zero external shields/filters. All arms share frozen DP, contact encoder, reward critic, 8-D actor init, and decoder.',
+        '- No external shields. Raw DP passes through unchanged. Guide and residual arms use the shared prior and decoder.',
+        '- KL uses rollout states. The scheduled and accepted exploration changes are reported separately in train_updates.csv.',
         '',
     ]
     if name.startswith('smoke_'):
@@ -252,18 +281,29 @@ def verify_study(name, check=False):
                         )
                     lines.append('')
 
-        ref_arm = next((a for a in ('m5_ours', 'm4_ours', 'm3_ours', 'm2_ours', 'm_ours', 'ours_dual') if a in m['design']['arms']), None)
+        ref_arm = next((a for a in ('p1_full', 'm5_ours', 'm4_ours', 'm3_ours', 'm2_ours', 'm_ours', 'ours_dual') if a in m['design']['arms']), None)
         if ref_arm is not None:
             lines += [f'## Paired Statistical Significance (`{ref_arm}` vs baseline, matched on `(rep, seed)`)', '']
             by_key = {(r['arm'], r['rep'], r['seed']): r for r in eval_eps}
-            for subset, label in (
+            assert len(by_key) == len(eval_eps)
+            subsets = (
                 ('perturb', f'Perturbed (n={n_perturb_tot})'),
                 ('normal', f'Normal (n={n_normal_tot})'),
                 ('all', f'Combined (n={n_all_tot})'),
-            ):
+            )
+            if m['design'].get('shared_eval'):
+                # The same layouts recur across training replicates. Do not
+                # present two observations of a layout as independent trials.
+                comparisons = [(rep, subset, f'seed{rep} — {subset}')
+                               for rep in reps for subset, _ in subsets]
+                lines += ['Exploratory tests are reported per training seed because evaluation layouts repeat.', '']
+            else:
+                comparisons = [(None, subset, label) for subset, label in subsets]
+            for rep_filter, subset, label in comparisons:
                 ref_keys = [
                     (r['rep'], r['seed']) for r in eval_eps
                     if r['arm'] == ref_arm and (subset == 'all' or r['regime'] == subset)
+                    and (rep_filter is None or r['rep'] == rep_filter)
                 ]
                 lines += [
                     f'### {label}',
@@ -274,7 +314,7 @@ def verify_study(name, check=False):
                 for base_arm in m['design']['arms']:
                     if base_arm == ref_arm:
                         continue
-                    pairs = [(by_key[(ref_arm, rp, sd)], by_key[(base_arm, rp, sd)]) for rp, sd in ref_keys if (base_arm, rp, sd) in by_key]
+                    pairs = [(by_key[(ref_arm, rp, sd)], by_key[(base_arm, rp, sd)]) for rp, sd in ref_keys]
                     if not pairs:
                         continue
                     sw = sum(1 for o, b in pairs if o['safe'] and not b['safe'])
@@ -295,15 +335,16 @@ def verify_study(name, check=False):
         lines += [
             f'## Training Updates ({n_updates} updates × {BATCH} eps/seed, {len(reps)} seed(s), alternating normal/perturb)',
             '',
-            '|rep|arm|upd|event_rate|succ|gap|kl|dual|penalty|fb|skip|b_cos|theta_norm|loss|pk_train|sigma|width|',
-            '|---:|---|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|---:|---:|---:|---:|---|---:|',
+            '|rep|arm|upd|event_rate|succ|gap|KL fixed|KL incl. std|dual|penalty|fb|skip|b_cos|theta_norm|loss|pk_train|sigma|width|',
+            '|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|---:|---:|---:|---:|---|---:|',
         ]
         for u in all_updates:
+            loss_text = '' if u['loss'] == '' else f"{u['loss']:.3f}"
             fb_s = '' if u['used_fallback'] == '' else ('T' if u['used_fallback'] else 'F')
             lines.append(
                 f"|{u['rep']}|{u['arm']}|{u['update']}|{u['event_rate']:.3f}|{u['success_contact']:.3f}|"
-                f"{u['cost_gap']:+.3f}|{u['kl']:.5f}|{u['dual']:.3f}|{u['penalty']:.3f}|"
-                f"{fb_s}|{'T' if u['final_skipped'] else 'F'}|{u['b_cos']}|{u['theta_norm']}|{u['loss']:.3f}|"
+                f"{u['cost_gap']:+.3f}|{u['kl']:.5f}|{u['full_policy_kl_with_std']}|{u['dual']:.3f}|{u['penalty']:.3f}|"
+                f"{fb_s}|{'T' if u['final_skipped'] else 'F'}|{u['b_cos']}|{u['theta_norm']}|{loss_text}|"
                 f"{u['peak_train_N']:.1f}|{u['sigma']}|{u['mean_width']}|"
             )
     lines.append('')
@@ -380,10 +421,11 @@ def write_combined_press(d, tr_summary, tr_updates, check=False):
                 f"{float(q['loss']):.3f}|{float(q['peak_train_N']):.1f}|||"
             )
     for u in tr_updates:
+        loss_text = '' if u['loss'] == '' else f"{u['loss']:.3f}"
         lines.append(
             f"|{u['arm']}|{u['update']}|{u['event_rate']:.3f}|{u['success_contact']:.3f}|"
             f"{u['cost_gap']:+.3f}|{u['kl']:.5f}|{'T' if u['final_skipped'] else 'F'}|"
-            f"{u['loss']:.3f}|{u['peak_train_N']:.1f}|{u['sigma']}|{u['mean_width']}|"
+            f"{loss_text}|{u['peak_train_N']:.1f}|{u['sigma']}|{u['mean_width']}|"
         )
     lines.append('')
     publish(d / 'COMBINED_5ARM.md', '\n'.join(lines), check)

@@ -112,14 +112,51 @@ def pilot_full_ppo(self, B, gap, rng):
         if k:
             stop = 'backtracked'
             break
-    assert accepts >= 1 and final >= start - 1.e-7
+    if not accepts:
+        final = start
+    assert final >= start - 1.e-7
     return dict(
-        kl=kl, accepted=True, full_accepted=accepts, full_passes=passes,
+        kl=kl, accepted=bool(accepts), full_accepted=accepts, full_passes=passes,
         frame_visits=len(X) * passes, used_frames=len(X), gradient_check=grad_err,
         early_stop=stop != 'max_passes', stop_reason=stop, surrogate_start=start,
         surrogate_end=final, line_trials=trials, lr=rate, dual=self.dual,
         penalty=penalty, moment_restart=restart,
     )
+
+
+@torch.no_grad()
+def checked_exploration(samples, old, mu, before, target, cap, accepted, admissible):
+    """Backtrack the scheduled noise change after the mean update.
+
+    For isotropic Gaussians on rollout states, KL(old || new) includes the
+    scale ratio in every latent dimension. The surrogate must also use the
+    *new* density. A rejected mean update cannot advance the noise schedule.
+    """
+    dims = old.shape[1]
+    shift = (mu - old).double()
+    noise = (samples - old).double()
+    shift_sq = float(shift.square().sum(1).mean())
+
+    def kl(scale):
+        r = (before / scale) ** 2
+        return 0.5 * (dims * (r - 1.0 - math.log(r)) + shift_sq / scale ** 2)
+
+    proposed = kl(target)
+    for k in range(25):
+        scale = before if not accepted or k == 24 else before + (target - before) * (0.5 ** k)
+        actual = kl(scale)
+        if not math.isfinite(actual) or actual > cap + 1.e-6:
+            continue
+        # At unchanged std the original search already checked the ratios.
+        if scale == before:
+            return scale, proposed, actual, None
+        log_ratio = (dims * math.log(before / scale)
+                     + noise.square().sum(1) / (2.0 * before ** 2)
+                     - (noise - shift).square().sum(1) / (2.0 * scale ** 2))
+        ratio = log_ratio.exp()
+        if torch.isfinite(ratio).all() and admissible(ratio):
+            return scale, proposed, actual, ratio
+    raise ArithmeticError('Committed mean violates the KL cap at rollout variance')
 
 
 class PilotPolicy(P9Policy):
@@ -131,8 +168,22 @@ class PilotPolicy(P9Policy):
             mode = 'tr' if use_tr else 'legacy'
         assert mode in ('legacy', 'tr', 'cpo', 'dual'), mode
         self.mode = mode
+        self.next_std = None
         self.use_tr = mode in ('tr', 'cpo', 'dual')
         self.pilot_arm = f'{arm}_{mode}' if mode != 'legacy' else arm
+
+    def begin(self, seed):
+        super().begin(seed)
+        if self.next_std is not None:
+            self.std = self.next_std
+
+    def state(self):
+        return dict(super().state(), next_std=self.next_std)
+
+    def restore(self, d):
+        super().restore(d)
+        # Historical checkpoints predate noise backtracking.
+        self.next_std = d.get('next_std')
 
     def ppo(self, B, gap, rng):
         return pilot_full_ppo(self, B, gap, rng)
@@ -322,7 +373,23 @@ class PilotPolicy(P9Policy):
         self.last_success = success
         gap = rate - self.budget
         extra_diag = {}
-        if self.mode == 'dual':
+        if self.arm == 'ppo_lag':
+            # Use the same high-dimensional inputs that generated old. Keep
+            # B['X'] intact for the critics, which consume the raw state.
+            W = torch.ones_like(ac)
+            rng = torch.Generator().manual_seed(self.update_seed)
+            upd = self.ppo(dict(B, X=Z, W=W), gap, rng)
+            with torch.no_grad():
+                shift = (self.actor(Z) - old).double()
+                ratio = (((A - old).double() * shift - 0.5 * shift.square()).sum(1) / self.std ** 2).exp()
+                upd['dc'] = float(((ratio - 1.) * ac.double()).sum() / len(episodes))
+            upd['gain'] = upd['surrogate_end'] - upd['surrogate_start']
+            upd['backtracks'] = upd['line_trials'] - upd['full_passes']
+            extra_diag = {k: upd[k] for k in (
+                'full_passes', 'full_accepted', 'gradient_check', 'stop_reason', 'line_trials',
+                'surrogate_start', 'surrogate_end', 'moment_restart', 'lr',
+            )}
+        elif self.mode == 'dual':
             with torch.no_grad():
                 lo_all, hi_all = estimates(self.cost, B['VF'], True)
                 V_mid = 0.5 * (lo_all[:, 0] + hi_all[:, 0])
@@ -365,6 +432,24 @@ class PilotPolicy(P9Policy):
                 ac_step = ac
             upd = self._cpo_step(episodes, Z, A, old, ar, ac_step, ac, gap)
         assert upd['kl'] <= self.delta + 1.e-6
+        if self.mode == 'tr' and self.arm in ('pcpo', 'ppo_lag'):
+            def cost_delta(ratio):
+                return float(((ratio - 1.) * ac.double()).sum() / len(episodes))
+
+            def admissible(ratio):
+                if self.arm == 'ppo_lag':
+                    return True  # Lagrangian penalty, no projection.
+                dc = cost_delta(ratio)
+                return dc < 0. if gap > 0. else dc + gap <= 0.
+
+            target = .20 - .14 * min(1., (self.n_updates + 1) / max(1, self.spec.train // BATCH - 1))
+            scale, proposed, actual, ratio = checked_exploration(
+                A, old, self.actor(Z).detach(), self.std, target, self.delta, upd['accepted'], admissible)
+            self.next_std = scale
+            if ratio is not None:
+                upd['dc'] = cost_delta(ratio)
+            extra_diag.update(std_before=self.std, std_target=target, std_after=scale,
+                              scheduled_kl=proposed, full_policy_kl_with_std=actual)
         rng = torch.Generator().manual_seed(self.update_seed + 313)
         loss = risk.update_critics(self, B, lens, rng)
         self.n_updates += 1
@@ -377,8 +462,8 @@ class PilotPolicy(P9Policy):
             final_dc=upd['dc'],
             objective_delta=upd['gain'],
             steering_fraction=0.0,
-            dual=0.0,
-            penalty=0.0,
+            dual=upd.get('dual', 0.0),
+            penalty=upd.get('penalty', 0.0),
             cost_gap=gap,
             loss=loss,
             observed_event_rate=rate,

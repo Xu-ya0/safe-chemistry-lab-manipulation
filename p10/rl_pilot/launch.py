@@ -56,12 +56,9 @@ def init(self, out, task, arm, rep, tag):
         self.policy = ManifoldV5Policy(task, arm, ntrain=ntrain, delta=meta['design'].get('delta', 0.04))
         self.ntrain = ntrain
         self.starts = full_cases
-    elif arm == 'vanilla_pcpo':
-        self.policy = PilotPolicy(task, 'pcpo', ntrain=ntrain, mode='tr')
-        self.ntrain = ntrain
-        self.starts = full_cases
-    elif arm == 'vanilla_ppo_lag':
-        self.policy = PilotPolicy(task, 'ppo_lag', ntrain=ntrain, mode='tr')
+    elif arm in ('vanilla_pcpo', 'vanilla_ppo_lag'):
+        self.policy = PilotPolicy(task, arm.removeprefix('vanilla_'), ntrain=ntrain, mode='tr')
+        self.policy.delta = float(meta['design']['delta'])
         self.ntrain = ntrain
         self.starts = full_cases
     elif arm in MANIFOLD_V4_SPECS:
