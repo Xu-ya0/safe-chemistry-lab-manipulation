@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+
+# Heavy simulator outputs & checkpoints (keep lightweight verified CSV/JSON/MD summaries)
+*.npz
+*.log
+resume.pt
+backup/
+opening/
+run.lock
+current.json
+extra/gpu.lock
+weights/dp/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

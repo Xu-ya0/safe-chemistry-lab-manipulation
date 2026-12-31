@@ -1,0 +1,16 @@
+{
+  "version": "manifold3_press_pilot",
+  "n": 408,
+  "formal": false,
+  "training": true,
+  "scope": "manifold-v3-6param-fair-rl-press-pilot",
+  "records": {
+    "done.json": "6a911cd335b3aeaadc77771caaba35422ae33117953f90fb0d974eb6b1d587be",
+    "frozen.json": "33bdcdca5b3954389126671fcee4fa488f80270a380d0b501616e4de861549c9",
+    "eval_summary.csv": "dca731a69a60402320b4825924e31e4ebf0c9243c14c7c0927fb78cc87c68e21",
+    "eval_episodes.csv": "9a521a2537cbda745c536c41d017c5e7148f90e19816f6e43cb96f3d51e24bf1",
+    "all_episodes.csv": "c5bbd4eae8f6c71206b9f34dea546355ba9999fcb354b6bb4bb74fb9fe39f856",
+    "train_updates.csv": "4959c96792009fcac16b28afb865e19cd390bc7ac8fcf2d5f2b41882beb03c7b",
+    "SUMMARY.md": "0adcbe6cab33a605d00ad1255bbb5ed00c4fb0385a9b94b1b771934bd9185fd6"
+  }
+}

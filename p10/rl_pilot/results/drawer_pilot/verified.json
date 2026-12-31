@@ -1,0 +1,16 @@
+{
+  "version": "drawer_pilot",
+  "n": 312,
+  "formal": false,
+  "training": true,
+  "scope": "small-scale-fair-rl-pilot-drawer",
+  "records": {
+    "done.json": "ee1aafd59b09b271e7b319ba66fe93486bcc900f8fcc6eacc7ceb2a4527b064c",
+    "frozen.json": "d457fb57a95f2837c29de5fd51e329a5370c79b3713ddca087fec58c76071a21",
+    "eval_summary.csv": "e4c8a9447aa4f5eecff2a156d358abf63200950cf5952fc982f6e89b8ca74164",
+    "eval_episodes.csv": "f80e75f33111f6e19009200627809c2da89ae1d9fcbc187e8a54ae1ecb450e25",
+    "all_episodes.csv": "0bb10e3e0aca2ee96d1da8100e31576b1ac698a6b1c1d4eba47065357fe23a35",
+    "train_updates.csv": "d35b2f6db057d0657f884fbfbfd6a8b126d57e8b5f242a38f4a00917b2628946",
+    "SUMMARY.md": "4e83edc3d22c14d0600e02c6dc9d2ff251eb6d30cac33f726450a7e2a595b39c"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "version": "formal_press",
+  "n": 1440,
+  "formal": true,
+  "training": true,
+  "scope": "formal-2seed-fair-rl-press",
+  "records": {
+    "done.json": "013935c7c3071769b230e622335c773c1c6888d61c4e5208987dd86e7d9d7ed2",
+    "frozen.json": "b8533aa53c58c46885462d9b2fb987c248d62b1329c2baac40d1ebc065788d2d",
+    "eval_summary.csv": "dfeb98a1c860a6e8deb7661eb86c6071aed643d9b886d7a3660a8b1acc4acc8a",
+    "eval_episodes.csv": "87fc744f8b1882889c2fe1d385ee8d74df8c490ef93ab7fa958ff38bf436b36b",
+    "all_episodes.csv": "56f67366d3325f97122c4796f23e94eb30715b9ed728bd264bcccffc29a22e6a",
+    "train_updates.csv": "7d78b5f3f1ffcc397321d2dc19a46fdafc6141b90fcf913edde6851299f77790",
+    "SUMMARY.md": "b0a0c687d7280578926364ba62296f35043ccba37c40b6bd92a337b87acd2ef1"
+  }
+}

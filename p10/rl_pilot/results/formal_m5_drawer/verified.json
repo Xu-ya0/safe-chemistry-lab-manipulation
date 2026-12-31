@@ -1,0 +1,16 @@
+{
+  "version": "formal_m5_drawer",
+  "n": 1320,
+  "formal": true,
+  "training": true,
+  "scope": "formal-2seed-manifold-v5-close_drawer",
+  "records": {
+    "done.json": "bad3af0cf517ff7ebad2ed30cf4b0b376aff13fff7f88de1152ab9c32900af0b",
+    "frozen.json": "b89cf30207fda610e7f05200455afaa986640456c5dc3e24cf83a27fa8315d2d",
+    "eval_summary.csv": "8c30ccc8c07fc1a46cf9cacf7ebd3d08a8870d8c9d10c7f58fb11fadb2088d9d",
+    "eval_episodes.csv": "25cfd6b22963d4831df05cd27e039e40ac789a4de5208de60670490ebc272597",
+    "all_episodes.csv": "31bbab6c58ec30d0ad503f216a783c6855d0076c019148f2038acf429e3756b6",
+    "train_updates.csv": "33eb9d61434143c7d0bc3496c9d488091ecd9c609e77a9d758e5b418a21eccd1",
+    "SUMMARY.md": "944cada3f44ec6555f841095607fb3be12e9507bd92148280b6b377a769328d0"
+  }
+}

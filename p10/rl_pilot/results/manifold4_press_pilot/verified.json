@@ -1,0 +1,16 @@
+{
+  "version": "manifold4_press_pilot",
+  "n": 504,
+  "formal": false,
+  "training": true,
+  "scope": "manifold-v4-signorini-6param-press-pilot",
+  "records": {
+    "done.json": "23bb751d233da8a21749c4e2e2feb733de277286a8b384c9477dac86e170c58e",
+    "frozen.json": "08a0a07ceb2e0fd272e020644f9ddbf35be16499233736f94a6488bf9ed1fcf3",
+    "eval_summary.csv": "845df9202bdd274cb1d7f8fc7179f22a67f8a19577914465ba7dce38c51565d2",
+    "eval_episodes.csv": "6a7bfddc7596593d119c8e7a6ec8d40683263475585c46a46b87341483d6537c",
+    "all_episodes.csv": "85656ffeaaa386d7560cdd7b5cdd2df3ba2a2958c306fb54cf7bb10748f8085e",
+    "train_updates.csv": "2b7aaa641e7fadc11efada7e64e04c3c8966b2c7a32dadef0c0f109833c58b9b",
+    "SUMMARY.md": "c711624bacebf727952044c34fbd5dbfe3bbbedbd2f4face2ca79bbc2961727b"
+  }
+}

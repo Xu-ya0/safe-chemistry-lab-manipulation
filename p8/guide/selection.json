@@ -1,0 +1,27 @@
+{
+  "inputs": {
+    "vector/gate.csv": "09e5150910b6180b3d8e98b7eb3b9ef0ae16a7b4ee34030f5a1981ca4cb1ef72",
+    "vector/plan.md": "07f15f527e15f65dbc550b4640e8c7ef7dc6f522955a6f1f55f4b52a5badceca",
+    "vector/model.py": "f4eba9387be8bd0f237cbbf4b2a059ca1d240fb501f433ecea958e0fa308911c",
+    "vector/train.py": "516888138a2e00093c918fe7faf98253e5a398086449c564d80213ae67488f79",
+    "vector/check.py": "4a571cac7eabf68aa6f0b69077ccf6780fb52d003fa8e2e03769a03e1bcea1dd",
+    "edge/criteria.csv": "701c0d096d68e7c0b7a09c43653b91add2884183ff9d8bf16c95eda425148680",
+    "face/criteria.csv": "995bfa0ccebc0407ba359c67308464c9b9d4dfcb66859ece58c6a3fb171c18eb",
+    "edge/windows/plan.json": "f9dc749cb555cd09465dfbd78f2eca28f8370c2e6f074b19d83cb1fcfd241385",
+    "face/windows/plan.json": "30651b1337718eada29ab0e1e38ad85a20c5b167bbecb53418f3051cca0beb80",
+    "edge/windows/close_drawer/done.json": "f0ded0f7e65f4f4c910dbd96503c75af225c5790490343adb340ee64656537d0",
+    "face/windows/press/done.json": "ecc655b18400f975ddacfd3943a396e56135bd42b6d4504bb1eb7ce39bb8938f",
+    "servo/test/decision.json": "8901fbe954d6b662e94d0a819cb71bc0e54377b150bd144b5cc5b0479f71322e",
+    "servo/test/derivative.csv": "76816ea6f17f936eeee905dd930c6c6713a26bfdae1ca32f7085d9275312f526",
+    "dry/decision.json": "a358c824c673ba2ecd54f0d894145428c2ce3037ad45623d59b192764165b74d",
+    "protocol.md": "dca9e38704a39c0b0a29f85b88cfc71ef7dc4c013f59799229c4eb75eba4249d"
+  },
+  "selected": {
+    "close_drawer": "level",
+    "press": null
+  },
+  "reference": "a60515a0e820404a47e2160b32b3b21ad0061e6352a9d2209c4cef484ad5cdea",
+  "training_inputs_only": true,
+  "controller": "servo",
+  "post_filter": false
+}

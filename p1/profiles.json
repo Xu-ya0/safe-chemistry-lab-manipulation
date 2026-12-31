@@ -1,0 +1,24 @@
+{
+  "close_drawer": {
+    "scene": "close_drawer",
+    "train_ids": [
+      0,
+      79
+    ],
+    "offset_m": 0.028515210184191578,
+    "gain_Ns_m": 124.7385281920166,
+    "holdout_coverage": 0.95,
+    "holdout_n": 20
+  },
+  "press": {
+    "scene": "press",
+    "train_ids": [
+      0,
+      79
+    ],
+    "offset_m": 0.05120576581359799,
+    "gain_Ns_m": 50.600530129107696,
+    "holdout_coverage": 0.9,
+    "holdout_n": 20
+  }
+}

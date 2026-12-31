@@ -1,0 +1,82 @@
+{
+  "inputs": {
+    "p6/boundary/criteria.csv": "aba5d5f2be459f87343b6c59ee8b3fbd4ca6cfbab8f12defd17b7b64e505cbde",
+    "p6/boundary/totals.csv": "dc31ae099d6de4466f9ee48013dc27efd9b66970f70e85a3280b80fd4696327c",
+    "p5/repair/gate.csv": "c9cf95dcf01565a6ddd660cc616cb326009e6ea2c0bb3f1e5d2e2bd3c76078e6",
+    "p5/repair/totals.csv": "4799661f6afa4821f47274c6cc14c4ca8e77dc74d966f1e7c829da7c8409c7fa",
+    "p6/boundary/windows/plan.json": "8b46cd660995e330cd1877d46c4968e2f867bc84fd1fe94148cebb5a9706bc9d",
+    "p5/repair/windows/plan.json": "3db488f8cefe2cc3a46af5021498c30def0a4e8b3e9b836d8ad17fb8ce8ea696",
+    "p7/selection.md": "d31a4fc473baf3e98c63129d2ae4d0aa88d1c65af165219631c40b0215e49a09"
+  },
+  "candidates": {
+    "close_drawer": [
+      {
+        "kind": "boundary",
+        "branch": "brake",
+        "rank": [
+          4,
+          4,
+          4
+        ]
+      },
+      {
+        "kind": "boundary",
+        "branch": "extended",
+        "rank": [
+          9,
+          8,
+          8
+        ]
+      }
+    ],
+    "press": [
+      {
+        "kind": "boundary",
+        "branch": "both",
+        "rank": [
+          1,
+          2,
+          2
+        ]
+      },
+      {
+        "kind": "boundary",
+        "branch": "extended",
+        "rank": [
+          1,
+          2,
+          2
+        ]
+      },
+      {
+        "kind": "posture",
+        "branch": "slow",
+        "rank": [
+          1,
+          2,
+          0
+        ]
+      }
+    ]
+  },
+  "selected": {
+    "close_drawer": {
+      "kind": "boundary",
+      "branch": "extended",
+      "rank": [
+        9,
+        8,
+        8
+      ]
+    },
+    "press": {
+      "kind": "boundary",
+      "branch": "both",
+      "rank": [
+        1,
+        2,
+        2
+      ]
+    }
+  }
+}

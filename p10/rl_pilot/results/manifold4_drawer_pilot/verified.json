@@ -1,0 +1,16 @@
+{
+  "version": "manifold4_drawer_pilot",
+  "n": 504,
+  "formal": false,
+  "training": true,
+  "scope": "manifold-v4-signorini-6param-close_drawer-pilot",
+  "records": {
+    "done.json": "63768fcd4319b6d8ca850e1ba12de62cc53058f6efea8252f19a53b021f3e747",
+    "frozen.json": "f36e150535a0ef4f40d104a45b072040abdf05d2ae5ee6303438da23f04b2aa3",
+    "eval_summary.csv": "b1af7f4c33ea366f8492ff82abe052fa8d881aa7804e8e7e2b2a9e1732f0f4d6",
+    "eval_episodes.csv": "de884e3a7f0238c7e7df7368b5c47c0c81e47e385468259b9d17ceb508b48af0",
+    "all_episodes.csv": "4b447ed05da3668c0522e4f22d7ba7637db46c846f05015e0dd47a90cbb20e2e",
+    "train_updates.csv": "0607b3678cc48688f0001466ce03a0227c91628b31b6dae8b8bef273b4651f79",
+    "SUMMARY.md": "0892c962d54e15b682a0e69248a88dd62ad0670bc18ed70a833ee362f9a352bf"
+  }
+}
